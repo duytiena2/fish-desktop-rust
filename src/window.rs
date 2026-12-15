@@ -93,7 +93,7 @@ const IDM_STYLE_FULL: usize = 1025;
 const IDM_STYLE_ZEN: usize = 1026;
 const IDM_TEST_ALERT_OK: usize = 1021;
 const IDM_TEST_ALERT_ERR: usize = 1022;
-const IDM_TEST_BREAK_TURTLE: usize = 1023;
+const IDM_TEST_BREAK_ALERT: usize = 1023;
 const IDM_TOGGLE_POMODORO: usize = 1024;
 const IDM_DISPLAY_ALL: usize = 1030;
 const IDM_DISPLAY_BASE: usize = 1031;
@@ -1349,8 +1349,8 @@ impl AppState {
                 let _ = AppendMenuW(
                     dev_menu,
                     MF_STRING,
-                    IDM_TEST_BREAK_TURTLE,
-                    w!("Test Break Sea Turtle"),
+                    IDM_TEST_BREAK_ALERT,
+                    w!("Test Break Reminder (BREAK)"),
                 );
                 let _ = AppendMenuW(
                     menu,
@@ -1500,9 +1500,9 @@ impl AppState {
             }
             IDM_TEST_ALERT_OK => self.aquarium.push_alert("ok: cargo build done"),
             IDM_TEST_ALERT_ERR => self.aquarium.push_alert("err: tests failed"),
-            IDM_TEST_BREAK_TURTLE => {
+            IDM_TEST_BREAK_ALERT => {
                 self.aquarium
-                    .trigger_break_turtle(Some("rest your eyes & sip water"));
+                    .push_alert("break: rest your eyes & sip water");
             }
             IDM_TOGGLE_AUTOSTART => {
                 let next = !autostart::is_enabled();
@@ -1871,7 +1871,6 @@ pub fn render_snapshot_bmp(out_path: &str, theme: Theme, mode: &str) -> Result<(
         }
         "night" => {
             aq.set_day_night_mode(DayNightMode::AlwaysNight);
-            aq.trigger_break_turtle(Some("rest your eyes & hydrate"));
         }
         "celebrate" | "ok" => {
             aq.set_day_night_mode(DayNightMode::AlwaysDay);
@@ -1883,7 +1882,6 @@ pub fn render_snapshot_bmp(out_path: &str, theme: Theme, mode: &str) -> Result<(
         }
         _ => {
             aq.set_day_night_mode(DayNightMode::AlwaysDay);
-            aq.trigger_break_turtle(None);
         }
     }
 
@@ -1891,7 +1889,7 @@ pub fn render_snapshot_bmp(out_path: &str, theme: Theme, mode: &str) -> Result<(
     aq.drop_food_at(560.0, 260.0, 5);
     aq.drop_food_at(780.0, 320.0, 4);
 
-    // Advance simulation so fish undulate, whales/turtles swim cleanly into center frame, and popups appear
+    // Advance simulation so fish undulate, whales swim cleanly into center frame, and popups appear
     let steps = match mode {
         "celebrate" | "ok" | "error" | "err" => 340,
         "night" => 520,

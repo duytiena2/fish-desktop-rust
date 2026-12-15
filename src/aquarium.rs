@@ -14,7 +14,7 @@ use std::f32::consts::{PI, TAU};
 
 pub use crate::species::Rgb;
 use crate::species::{classify_glyph_role, ColorRole, FishSpecies, SpeciesColors, SwimContext};
-use crate::wildlife::{BottomCrab, Plankton, SeaTurtle};
+use crate::wildlife::{BottomCrab, Plankton};
 
 /// Visual color theme selectable from the system tray menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,8 +171,6 @@ pub struct ThemePalette {
     pub predator: Rgb,
     pub predator_lunge: Rgb,
     pub crab: Rgb,
-    pub turtle_shell: Rgb,
-    pub turtle_skin: Rgb,
     pub plankton: Rgb,
     pub whale: Rgb,
     pub whale_wave: Rgb,
@@ -195,8 +193,6 @@ impl Theme {
                 predator: (182, 255, 198),
                 predator_lunge: (230, 255, 140),
                 crab: (132, 255, 118),
-                turtle_shell: (42, 214, 104),
-                turtle_skin: (148, 255, 176),
                 plankton: (96, 224, 138),
                 whale: (128, 255, 178),
                 whale_wave: (0, 196, 86),
@@ -215,8 +211,6 @@ impl Theme {
                 predator: (255, 128, 56),
                 predator_lunge: (255, 86, 48),
                 crab: (255, 142, 48),
-                turtle_shell: (228, 162, 42),
-                turtle_skin: (255, 214, 112),
                 plankton: (238, 196, 112),
                 whale: (255, 206, 84),
                 whale_wave: (214, 134, 24),
@@ -235,8 +229,6 @@ impl Theme {
                 predator: (174, 212, 242),
                 predator_lunge: (255, 104, 104),
                 crab: (255, 122, 86),
-                turtle_shell: (72, 224, 164),
-                turtle_skin: (144, 248, 206),
                 plankton: (146, 232, 255),
                 whale: (132, 232, 255),
                 whale_wave: (38, 186, 232),
@@ -607,7 +599,6 @@ pub struct Aquarium {
     seaweeds: Vec<Seaweed>,
     crabs: Vec<BottomCrab>,
     planktons: Vec<Plankton>,
-    turtles: Vec<SeaTurtle>,
     bubbles: Vec<Bubble>,
     foods: Vec<FoodPellet>,
     eat_popups: Vec<EatPopup>,
@@ -621,7 +612,6 @@ pub struct Aquarium {
     pomodoro_enabled: bool,
     pomodoro_elapsed: f32,
     celebration_timer: f32,
-    rare_visitor_timer: f32,
     total_meals_fed: u64,
 }
 
@@ -630,7 +620,6 @@ const MAX_BUBBLES: usize = 96;
 const MAX_FOOD_PELLETS: usize = 64;
 const MAX_EAT_POPUPS: usize = 24;
 const MAX_ACTIVE_WHALES: usize = 2;
-const MAX_ACTIVE_TURTLES: usize = 2;
 const POMODORO_INTERVAL_SECS: f32 = 45.0 * 60.0;
 /// Virtual tank depth in pixels used to convert normalized `z` (`0.0..1.0`) to metric 3D distance.
 const TANK_DEPTH_PX: f32 = 260.0;
@@ -669,7 +658,6 @@ impl Aquarium {
             seaweeds: Vec::with_capacity(32),
             crabs: Vec::with_capacity(6),
             planktons: Vec::with_capacity(32),
-            turtles: Vec::with_capacity(MAX_ACTIVE_TURTLES),
             bubbles: Vec::with_capacity(48),
             foods: Vec::with_capacity(32),
             eat_popups: Vec::with_capacity(MAX_EAT_POPUPS),
@@ -683,7 +671,6 @@ impl Aquarium {
             pomodoro_enabled: false,
             pomodoro_elapsed: 0.0,
             celebration_timer: 0.0,
-            rare_visitor_timer: 42.0,
             total_meals_fed: 0,
         };
         aq.populate_initial_scene();
@@ -1083,37 +1070,6 @@ impl Aquarium {
         self.total_meals_fed
     }
 
-    /// Launch a graceful sea turtle across the tank (optionally towing a gentle break message).
-    pub fn trigger_break_turtle(&mut self, message: Option<&str>) {
-        if self.turtles.len() >= MAX_ACTIVE_TURTLES {
-            self.turtles.remove(0);
-        }
-        let (common_top, common_bottom) = self.whale_vertical_range();
-        let common_h = (common_bottom - common_top).max(240.0);
-        let y = common_top + (common_h * 0.28).clamp(70.0, 290.0);
-        let facing_right = message.is_none() && (self.rng.next_u64() & 1) == 0;
-        let (x, vx) = if facing_right {
-            (self.world_left - 96.0, 56.0)
-        } else {
-            (self.world_right + 48.0, -56.0)
-        };
-        let banner = message.map(|m| {
-            let clean = sanitize_alert_message(m);
-            format!("~~ [ Break | {} ]", clean)
-        });
-        self.turtles.push(SeaTurtle {
-            x,
-            y,
-            vx,
-            facing_right,
-            bob_phase: self.rng.range_f32(0.0, TAU),
-            flipper_timer: 0.0,
-            flipper_frame: 0,
-            bubble_timer: 0.4,
-            banner,
-        });
-    }
-
     pub fn spawn_shiny_fish(&mut self) {
         let vp_idx = self.rng.range_usize(0, self.viewports.len());
         let vp = self.viewports[vp_idx];
@@ -1273,10 +1229,7 @@ impl Aquarium {
         };
 
         match mood {
-            AlertMood::Break => {
-                self.trigger_break_turtle(Some(&text));
-                return;
-            }
+            AlertMood::Break => {}
             AlertMood::Celebration => {
                 self.celebration_timer = self.celebration_timer.max(4.5);
                 // Burst celebratory bubbles across active monitors
@@ -1370,11 +1323,10 @@ impl Aquarium {
         self.update_jellyfishes(dt);
         self.update_crabs(dt);
         self.update_planktons(dt);
-        self.update_turtles(dt);
         self.update_whales(dt);
         self.update_bubbles(dt);
         self.update_eat_popups(dt);
-        self.update_pomodoro_and_rare_visitors(dt);
+        self.update_pomodoro(dt);
         self.try_launch_pending_alerts();
     }
 
@@ -1431,52 +1383,12 @@ impl Aquarium {
         }
     }
 
-    fn update_turtles(&mut self, dt: f32) {
-        let mut wake_bubbles: [(f32, f32); 4] = [(0.0, 0.0); 4];
-        let mut wake_count = 0usize;
-
-        for t in &mut self.turtles {
-            t.x += t.vx * dt;
-            t.bob_phase += dt * 1.4;
-            t.flipper_timer += dt * 1.85;
-            if t.flipper_timer >= 1.0 {
-                t.flipper_timer -= 1.0;
-                t.flipper_frame ^= 1;
-            }
-            t.bubble_timer -= dt;
-            if t.bubble_timer <= 0.0 {
-                t.bubble_timer = 1.1;
-                if wake_count < wake_bubbles.len() {
-                    let bx = if t.facing_right { t.x - 16.0 } else { t.x + 84.0 };
-                    wake_bubbles[wake_count] = (bx, t.y + 4.0);
-                    wake_count += 1;
-                }
-            }
-        }
-        for &(bx, by) in &wake_bubbles[..wake_count] {
-            self.spawn_bubble(bx, by);
-        }
-
-        let left_exit = self.world_left - 520.0;
-        let right_exit = self.world_right + 220.0;
-        self.turtles
-            .retain(|t| t.x > left_exit && t.x < right_exit);
-    }
-
-    fn update_pomodoro_and_rare_visitors(&mut self, dt: f32) {
+    fn update_pomodoro(&mut self, dt: f32) {
         if self.pomodoro_enabled {
             self.pomodoro_elapsed += dt;
             if self.pomodoro_elapsed >= POMODORO_INTERVAL_SECS {
                 self.pomodoro_elapsed = 0.0;
-                self.trigger_break_turtle(Some("45m passed - rest your eyes & hydrate!"));
-            }
-        }
-
-        self.rare_visitor_timer -= dt;
-        if self.rare_visitor_timer <= 0.0 {
-            self.rare_visitor_timer = self.rng.range_f32(55.0, 110.0);
-            if self.turtles.is_empty() {
-                self.trigger_break_turtle(None);
+                self.push_alert("break: 45m passed - rest your eyes & hydrate!");
             }
         }
     }
@@ -2626,39 +2538,6 @@ impl Aquarium {
             emit_fish_entity(fish, self.time, ox, oy, cell_sizes, theme_idx, lighting, haze_rgb, &mut emit);
         }
 
-        // Graceful Sea Turtles
-        let turtle_shell = lighting.apply(palette.turtle_shell, false);
-        let turtle_skin = lighting.apply(palette.turtle_skin, false);
-        let turtle_eye = lighting.apply((255, 255, 232), true);
-        let turtle_banner_color = lighting.apply(palette.alert_ok, true);
-        let mut utf8_turtle = [0u8; 4];
-        for turtle in &self.turtles {
-            if turtle.x < vp.left - 520.0 || turtle.x > vp.right + 160.0 {
-                continue;
-            }
-            let bob_y = turtle.bob_phase.sin() * 4.5;
-            let bx = (turtle.x - ox).round() as i32;
-            let by = (turtle.y - oy + bob_y).round() as i32;
-            let lines = turtle.sprite();
-            for (row, &line) in lines.iter().enumerate() {
-                let py = by + (row as f32 * mid_ch).round() as i32;
-                for (col, ch) in line.chars().enumerate() {
-                    if ch == ' ' {
-                        continue;
-                    }
-                    let px = bx + (col as f32 * mid_cw).round() as i32;
-                    let c = SeaTurtle::glyph_color(ch, turtle_shell, turtle_skin, turtle_eye);
-                    let g = ch.encode_utf8(&mut utf8_turtle);
-                    emit(px, py, g, c, 245, 2);
-                }
-            }
-            if let Some(ref banner) = turtle.banner {
-                let banner_x = bx + (10.5 * mid_cw).round() as i32;
-                let banner_y = by + mid_ch.round() as i32;
-                emit(banner_x, banner_y, banner, turtle_banner_color, 250, 2);
-            }
-        }
-
         emit_predators_on_plane(2, &mut emit);
 
         // ==================== PLANE 3: MID-NEAR (19px) ====================
@@ -3359,7 +3238,7 @@ mod tests {
     }
 
     #[test]
-    fn ipc_moods_trigger_error_enrage_and_break_turtle() {
+    fn ipc_moods_trigger_error_enrage_and_break_alert() {
         let mut aq = Aquarium::new(1280.0, 720.0, 101);
         aq.push_alert("err: unit tests failed");
         assert_eq!(aq.active_whale_count(), 1);
@@ -3367,12 +3246,11 @@ mod tests {
         assert!(aq.predators[0].enraged_timer > 0.0);
 
         aq.push_alert("break: drink water");
-        assert_eq!(aq.turtles.len(), 1);
-        assert!(aq.turtles[0]
-            .banner
-            .as_deref()
-            .unwrap_or("")
-            .contains("drink water"));
+        assert_eq!(aq.active_whale_count(), 2);
+        assert_eq!(aq.active_whales[1].mood, AlertMood::Break);
+        assert!(aq.active_whales[1]
+            .banner_line
+            .contains("[ BREAK | drink water ]"));
     }
 
     #[test]
