@@ -1,4 +1,4 @@
-//! Regal 3-line Fancy Koi.
+//! Regal sleek Fancy Koi (1-line long ribbon body for seamless 3D S-curve bending).
 //!
 //! Personality:
 //! - Calm, majestic upper-to-mid cruiser with wide sweeping arcs and deep, slow S-curve body sweeps.
@@ -6,8 +6,8 @@
 
 use super::{SpeciesProfile, SwimContext};
 
-pub const LINE_COUNT: usize = 3;
-pub const CHAR_WIDTH: usize = 7;
+pub const LINE_COUNT: usize = 1;
+pub const CHAR_WIDTH: usize = 8;
 
 pub const PROFILE: SpeciesProfile = SpeciesProfile {
     name: "FancyKoi",
@@ -43,14 +43,14 @@ pub const PROFILE: SpeciesProfile = SpeciesProfile {
 
 pub fn sprite(facing_right: bool, frame: usize, eating: bool) -> &'static [&'static str] {
     match (facing_right, frame & 1, eating) {
-        (true, 0, false) => &["  ▁▁◣▁", "»═(((◉▸", "  ▔▔◤▔"],
-        (true, 0, true) => &["  ▁▁◣▁", "»═(((◉O", "  ▔▔◤▔"],
-        (true, _, false) => &["  ▁▁◣▁", "≈═(((◉▸", "  ▔▔◤▔"],
-        (true, _, true) => &["  ▁▁◣▁", "≈═(((◉O", "  ▔▔◤▔"],
-        (false, 0, false) => &[" ▁◢▁▁", "◂◉)))═«", " ▔◥▔▔"],
-        (false, 0, true) => &[" ▁◢▁▁", "O◉)))═«", " ▔◥▔▔"],
-        (false, _, false) => &[" ▁◢▁▁", "◂◉)))═≈", " ▔◥▔▔"],
-        (false, _, true) => &[" ▁◢▁▁", "O◉)))═≈", " ▔◥▔▔"],
+        (true, 0, false) => &["»~((((o>"],
+        (true, 0, true) => &["»~((((O>"],
+        (true, _, false) => &["≈~((((o>"],
+        (true, _, true) => &["≈~((((O>"],
+        (false, 0, false) => &["<o))))~«"],
+        (false, 0, true) => &["<O))))~«"],
+        (false, _, false) => &["<o))))~≈"],
+        (false, _, true) => &["<O))))~≈"],
     }
 }
 

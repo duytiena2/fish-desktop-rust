@@ -1,4 +1,4 @@
-//! Playful 3-line Reef Tang.
+//! Playful Reef Tang (compact 1-line Blue Tang with yellow tail for fluid bending).
 //!
 //! Personality:
 //! - Bold, curious reef explorer patrolling lower-to-mid waters near the swaying seaweed.
@@ -6,7 +6,7 @@
 
 use super::{SpeciesProfile, SwimContext};
 
-pub const LINE_COUNT: usize = 3;
+pub const LINE_COUNT: usize = 1;
 pub const CHAR_WIDTH: usize = 6;
 
 pub const PROFILE: SpeciesProfile = SpeciesProfile {
@@ -43,14 +43,14 @@ pub const PROFILE: SpeciesProfile = SpeciesProfile {
 
 pub fn sprite(facing_right: bool, frame: usize, eating: bool) -> &'static [&'static str] {
     match (facing_right, frame & 1, eating) {
-        (true, 0, false) => &["  ▁◣▁", "▶(((◉╲", " ╰◤▔▔╯"],
-        (true, 0, true) => &["  ▁◣▁", "▶(((◉O", " ╰◤▔▔╯"],
-        (true, _, false) => &["  ▁◣▁", "▷(((◉╲", " ╰◤▔▔╯"],
-        (true, _, true) => &["  ▁◣▁", "▷(((◉O", " ╰◤▔▔╯"],
-        (false, 0, false) => &[" ▁◢▁", "╱◉)))◀", "╰▔▔◥╯"],
-        (false, 0, true) => &[" ▁◢▁", "O◉)))◀", "╰▔▔◥╯"],
-        (false, _, false) => &[" ▁◢▁", "╱◉)))◁", "╰▔▔◥╯"],
-        (false, _, true) => &[" ▁◢▁", "O◉)))◁", "╰▔▔◥╯"],
+        (true, 0, false) => &["▶(((o>"],
+        (true, 0, true) => &["▶(((O>"],
+        (true, _, false) => &["▷(((o>"],
+        (true, _, true) => &["▷(((O>"],
+        (false, 0, false) => &["<o)))◀"],
+        (false, 0, true) => &["<O)))◀"],
+        (false, _, false) => &["<o)))◁"],
+        (false, _, true) => &["<O)))◁"],
     }
 }
 
