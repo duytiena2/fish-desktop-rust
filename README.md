@@ -6,7 +6,7 @@
 
 1. **Cửa sổ Layered Win32 & Tối ưu Máy Cấu Hình Thấp (Smooth 60 FPS / Eco 30 FPS):**
    - **Hồ cá hợp nhất xuyên đa màn hình (Unified Multi-Monitor Tank):** mặc định gộp tất cả màn hình thành 1 đại dương dùng chung — cá, đàn cá, cá mập và cá voi banner bơi xuyên mượt từ màn hình này sang màn hình kia; hoặc chọn riêng từng màn hình trong `Display`.
-   - **Luôn ở tầng nền Desktop & Bơi trước/sau Icon 3D (`Swim Behind Desktop Icons`):** tự động kẹp 2 lớp bề mặt trong suốt vào giữa tầng `SHELLDLL_DefView` (Icon Desktop) và `WorkerW` (hỗ trợ cả Windows 11 24H2/25H2+ lẫn Windows 10/23H2) — cá tầng xa (`scale 0..=2`, `z < 0.60`) luồn ra **sau** icon Desktop, cá tầng gần (`scale 3..=4`, `z >= 0.60`) bơi ra **trước** icon Desktop, click xuyên qua (`Ghost Mode`) và không giật khi `Win + D`.
+   - **Luôn ở tầng nền Desktop** (`Progman`-owned + `HWND_BOTTOM`, không dùng `WS_EX_TOPMOST`): bơi phía sau toàn bộ cửa sổ đang mở, click xuyên qua (`Ghost Mode`), không bị ẩn và không giật khi nhấn `Win + D` nhờ nhịp timer `15ms` ổn định + `smoothed_dt`.
    - **Tank Style (`Full Ecosystem` vs `Zen Minimal`):** chuyển nhanh từ System Tray giữa hệ sinh thái đầy đủ (bọt khí mỏng trong suốt, rong biển 3 cụm tự nhiên, 1 cua đáy) hoặc chế độ tối giản (`Zen Minimal`) giữ các đàn cá bơi lượn mềm mại thành dải lụa (`Minnow`, `StarTetra`) cùng `Betta` & `FancyKoi`, tắt cá mập/sứa/cua để thật êm mắt.
    - **Eco Mode (30 FPS) vs Smooth Mode (60 FPS):** chuyển ngay từ System Tray hoặc cờ `--eco` / `--smooth`.
    - **Lưu cấu hình & Khởi động cùng Windows:** tự lưu thiết lập tại `%APPDATA%\AsciiAquarium\config.ini`, có tùy chọn `Start with Windows` (Registry `HKCU\...\Run`).

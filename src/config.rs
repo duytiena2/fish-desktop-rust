@@ -48,7 +48,6 @@ pub struct AppConfig {
     pub tank_style: TankStyle,
     pub performance: PerformanceMode,
     pub ghost_mode: bool,
-    pub swim_behind_icons: bool,
     pub click_desktop_to_feed: bool,
     pub cursor_interact: bool,
     pub predator_enabled: bool,
@@ -67,7 +66,6 @@ impl Default for AppConfig {
             tank_style: TankStyle::FullEcosystem,
             performance: PerformanceMode::Smooth60,
             ghost_mode: true,
-            swim_behind_icons: true,
             click_desktop_to_feed: true,
             cursor_interact: true,
             predator_enabled: true,
@@ -123,12 +121,11 @@ impl AppConfig {
             Some(i) => i.to_string(),
         };
         format!(
-            "theme={}\ntank_style={}\nperformance={}\nghost_mode={}\nswim_behind_icons={}\nclick_desktop_to_feed={}\ncursor_interact={}\npredator_enabled={}\nday_night_mode={}\npomodoro_enabled={}\ndisplay={}\ntotal_meals_fed={}\n",
+            "theme={}\ntank_style={}\nperformance={}\nghost_mode={}\nclick_desktop_to_feed={}\ncursor_interact={}\npredator_enabled={}\nday_night_mode={}\npomodoro_enabled={}\ndisplay={}\ntotal_meals_fed={}\n",
             theme_str,
             self.tank_style.as_str(),
             self.performance.as_str(),
             self.ghost_mode,
-            self.swim_behind_icons,
             self.click_desktop_to_feed,
             self.cursor_interact,
             self.predator_enabled,
@@ -171,11 +168,6 @@ impl AppConfig {
                 "ghost_mode" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.ghost_mode = b;
-                    }
-                }
-                "swim_behind_icons" => {
-                    if let Some(b) = parse_bool(val) {
-                        cfg.swim_behind_icons = b;
                     }
                 }
                 "click_desktop_to_feed" => {
@@ -311,7 +303,6 @@ mod tests {
             tank_style: TankStyle::ZenMinimal,
             performance: PerformanceMode::Eco30,
             ghost_mode: false,
-            swim_behind_icons: false,
             click_desktop_to_feed: false,
             cursor_interact: true,
             predator_enabled: false,

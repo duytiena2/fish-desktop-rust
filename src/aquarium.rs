@@ -52,33 +52,6 @@ pub enum TankStyle {
     ZenMinimal,
 }
 
-/// Depth layer filter used when sandwiching the aquarium behind and in front of desktop icons.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DepthPass {
-    /// Emit every depth plane onto a single overlay surface.
-    All,
-    /// Emit far & mid depth glyphs (`scale 0..=2`, `z < 0.60`) behind desktop icons.
-    BehindIcons,
-    /// Emit near foreground glyphs (`scale 3..=4`, `z >= 0.60`) plus interactive overlays in front of icons.
-    InFrontOfIcons,
-}
-
-impl DepthPass {
-    #[inline]
-    fn allows_scale(self, scale_idx: usize) -> bool {
-        match self {
-            DepthPass::All => true,
-            DepthPass::BehindIcons => scale_idx <= 2,
-            DepthPass::InFrontOfIcons => scale_idx >= 3,
-        }
-    }
-
-    #[inline]
-    fn allows_overlay(self) -> bool {
-        matches!(self, DepthPass::All | DepthPass::InFrontOfIcons)
-    }
-}
-
 impl TankStyle {
     #[inline]
     pub fn includes_species(self, species: FishSpecies) -> bool {
@@ -2388,32 +2361,10 @@ impl Aquarium {
         vp: ViewportRect,
         cell_sizes: [(f32, f32); 5],
         ghost_mode: bool,
-        emit: F,
+        mut emit: F,
     ) where
         F: FnMut(i32, i32, &str, Rgb, u8, usize),
     {
-        self.emit_draw_commands_for_viewport_pass(vp, cell_sizes, ghost_mode, DepthPass::All, emit);
-    }
-
-    /// Emit visible glyphs filtered by `DepthPass` so far/mid glyphs (`scale 0..=2`) can render
-    /// behind Windows Desktop icons while near foreground glyphs (`scale 3..=4`) swim in front!
-    pub fn emit_draw_commands_for_viewport_pass<F>(
-        &self,
-        vp: ViewportRect,
-        cell_sizes: [(f32, f32); 5],
-        ghost_mode: bool,
-        pass: DepthPass,
-        mut emit_raw: F,
-    ) where
-        F: FnMut(i32, i32, &str, Rgb, u8, usize),
-    {
-        // Filter world-space aquatic glyphs per-glyph by their 3D perspective scale index, so a
-        // fish arcing through z=0.60 seamlessly ducks its head behind icons while its tail is still in front!
-        let mut emit = |x: i32, y: i32, text: &str, rgb: Rgb, alpha: u8, scale_idx: usize| {
-            if pass.allows_scale(scale_idx) {
-                emit_raw(x, y, text, rgb, alpha, scale_idx);
-            }
-        };
         let palette = self.theme.palette();
         let theme_idx = self.theme.index();
         let lighting = DayLighting::for_hour(self.day_night_mode, self.local_hour);
@@ -2426,8 +2377,7 @@ impl Aquarium {
         let (mid_cw, mid_ch) = cell_sizes[2];
         let is_zen = self.tank_style == TankStyle::ZenMinimal;
 
-        let emit_seaweed_layer =
-            |layer: u8, emit: &mut dyn FnMut(i32, i32, &str, Rgb, u8, usize)| {
+        let emit_seaweed_layer = |layer: u8, emit: &mut F| {
             let (scale_idx, z_val, alpha_main, alpha_sub) = match layer {
                 0 => (0usize, 0.08_f32, 112u8, 86u8),
                 1 => (2usize, 0.50_f32, 192u8, 152u8),
@@ -2488,8 +2438,7 @@ impl Aquarium {
             }
         };
 
-        let emit_predators_on_plane =
-            |plane: usize, emit: &mut dyn FnMut(i32, i32, &str, Rgb, u8, usize)| {
+        let emit_predators_on_plane = |plane: usize, emit: &mut F| {
             if is_zen {
                 return;
             }
@@ -2790,12 +2739,6 @@ impl Aquarium {
             emit((b.x - ox).round() as i32, local_y.round() as i32, symbol, bubble_color, alpha, b_scale);
         }
 
-        // Interactive overlays (food pellets, eat/shiny popups, alert whales, HUD) always stay
-        // in front of desktop icons so they are never hidden behind shortcuts.
-        if !pass.allows_overlay() {
-            return;
-        }
-
         // Sinking food pellets
         let food_color = lighting.apply(palette.food, true);
         for f in &self.foods {
@@ -2814,7 +2757,7 @@ impl Aquarium {
             } else {
                 245
             };
-            emit_raw(
+            emit(
                 (f.x - ox - mid_cw * 0.5).round() as i32,
                 (f.y - oy - mid_ch * 0.5).round() as i32,
                 symbol,
@@ -2852,7 +2795,7 @@ impl Aquarium {
                 let half_w = (popup.text.chars().count() as f32 * mid_cw) * 0.5;
                 let px = (popup.x - ox - half_w).round() as i32;
                 let py = (popup.y - oy).round() as i32;
-                emit_raw(px, py, popup.text, food_color, alpha, 2);
+                emit(px, py, popup.text, food_color, alpha, 2);
             }
         }
 
@@ -2901,14 +2844,14 @@ impl Aquarium {
             };
             let wave_rgb = lighting.apply(palette.whale_wave, false);
 
-            emit_raw(bx, by, spout0, bubble_color, 235, 2);
-            emit_raw(bx, by + row_h, spout1, bubble_color, 240, 2);
-            emit_raw(bx, by + row_h * 2, tail_top, whale_rgb, 250, 2);
-            emit_raw(bx, by + row_h * 3, tail_mid, whale_rgb, 250, 2);
-            emit_raw(bx, by + row_h * 4, " |  O        \\___/  |", whale_rgb, 255, 2);
+            emit(bx, by, spout0, bubble_color, 235, 2);
+            emit(bx, by + row_h, spout1, bubble_color, 240, 2);
+            emit(bx, by + row_h * 2, tail_top, whale_rgb, 250, 2);
+            emit(bx, by + row_h * 3, tail_mid, whale_rgb, 250, 2);
+            emit(bx, by + row_h * 4, " |  O        \\___/  |", whale_rgb, 255, 2);
             let banner_x = bx + (21.0 * mid_cw).round() as i32;
-            emit_raw(banner_x, by + row_h * 4, &whale.banner_line, banner_rgb, 255, 2);
-            emit_raw(bx, by + row_h * 5, wave, wave_rgb, 215, 2);
+            emit(banner_x, by + row_h * 4, &whale.banner_line, banner_rgb, 255, 2);
+            emit(bx, by + row_h * 5, wave, wave_rgb, 215, 2);
         }
 
         // Subtle Feeding Mode indicator when Ghost Mode (Click-Through) is OFF
@@ -2916,7 +2859,7 @@ impl Aquarium {
             let hint = "[ FEEDING MODE: Left-Click desktop to drop food | Right-Click -> Ghost Mode ]";
             let hint_w = (hint.len() as f32) * mid_cw;
             let hx = ((vw - hint_w) * 0.5).max(16.0).round() as i32;
-            emit_raw(hx, 14, hint, lighting.apply(palette.hud, true), 235, 2);
+            emit(hx, 14, hint, lighting.apply(palette.hud, true), 235, 2);
         }
     }
 }
@@ -3072,7 +3015,7 @@ fn emit_fish_entity<F>(
     haze_rgb: Rgb,
     emit: &mut F,
 ) where
-    F: FnMut(i32, i32, &str, Rgb, u8, usize) + ?Sized,
+    F: FnMut(i32, i32, &str, Rgb, u8, usize),
 {
     let profile = fish.species.profile();
     let z = fish.z.clamp(0.0, 1.0);
@@ -3147,7 +3090,7 @@ fn emit_3d_spine_sprite<F>(
     time: f32,
     emit: &mut F,
 ) where
-    F: FnMut(i32, i32, &str, Rgb, u8, usize) + ?Sized,
+    F: FnMut(i32, i32, &str, Rgb, u8, usize),
 {
     let row_count = lines.len();
     if row_count == 0 || spine_x.is_empty() {
@@ -3816,40 +3759,6 @@ mod tests {
             "*shiny!* popup x={} should stay aligned above tracked fish x={}",
             popup.x,
             fish.x
-        );
-    }
-
-    #[test]
-    fn depth_pass_partitions_behind_and_in_front_of_icons_cleanly() {
-        let vp = ViewportRect {
-            left: 0.0,
-            top: 0.0,
-            right: 1920.0,
-            bottom: 1080.0,
-        };
-        let mut aq = Aquarium::new_with_viewports(vec![vp], 4242);
-        aq.drop_food_at(600.0, 400.0, 3);
-        let cell_sizes = [(6.0, 10.0), (8.0, 13.0), (10.0, 16.0), (12.0, 19.0), (14.0, 23.0)];
-
-        let mut all_count = 0usize;
-        let mut behind_count = 0usize;
-        let mut front_count = 0usize;
-        aq.emit_draw_commands_for_viewport_pass(vp, cell_sizes, true, DepthPass::All, |_, _, _, _, _, _| {
-            all_count += 1;
-        });
-        aq.emit_draw_commands_for_viewport_pass(vp, cell_sizes, true, DepthPass::BehindIcons, |_, _, _, _, _, scale| {
-            assert!(scale <= 2, "BehindIcons pass must only emit far/mid scales 0..=2");
-            behind_count += 1;
-        });
-        aq.emit_draw_commands_for_viewport_pass(vp, cell_sizes, true, DepthPass::InFrontOfIcons, |_, _, _, _, _, _| {
-            front_count += 1;
-        });
-
-        assert!(behind_count > 20 && front_count > 20);
-        assert_eq!(
-            behind_count + front_count,
-            all_count,
-            "BehindIcons + InFrontOfIcons must partition All exactly with zero overlap or drops"
         );
     }
 }

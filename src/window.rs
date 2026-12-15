@@ -48,25 +48,23 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW,
-    FindWindowW, GetClassNameW, GetCursorPos, GetMessageW, GetParent, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW,
-    SetForegroundWindow, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
-    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
-    UpdateLayeredWindowIndirect, WindowFromPoint, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HHOOK,
-    HICON, HWND_BOTTOM, HWND_TOP, ICONINFO, IDC_ARROW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SMTO_NORMAL,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetClassNameW, GetCursorPos, GetMessageW, GetParent, GetSystemMetrics, GetWindowLongPtrW,
+    IsWindow, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, SystemParametersInfoW, TrackPopupMenu,
+    TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindowIndirect, WindowFromPoint,
+    GWLP_USERDATA, GWL_EXSTYLE, HHOOK, HICON, HWND_BOTTOM, ICONINFO, IDC_ARROW, MA_NOACTIVATE,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MONITORINFOF_PRIMARY, MSG,
+    MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WH_MOUSE_LL, WINDOWPOS, WM_APP, WM_CLOSE, WM_COMMAND,
     WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGING,
-    WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP, WS_VISIBLE,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_VISIBLE,
 };
 
-use crate::aquarium::{Aquarium, DayNightMode, DepthPass, Rgb, TankStyle, Theme, ViewportRect};
+use crate::aquarium::{Aquarium, DayNightMode, Rgb, TankStyle, Theme, ViewportRect};
 use crate::config::{autostart, AppConfig, PerformanceMode};
 use crate::ipc::IpcServer;
 
@@ -83,7 +81,6 @@ const IDM_TOGGLE_PREDATOR: usize = 1005;
 const IDM_TOGGLE_CURSOR_INTERACT: usize = 1006;
 const IDM_SPAWN_SHINY: usize = 1007;
 const IDM_TOGGLE_AUTOSTART: usize = 1008;
-const IDM_TOGGLE_BEHIND_ICONS: usize = 1009;
 const IDM_THEME_MATRIX: usize = 1010;
 const IDM_THEME_AMBER: usize = 1011;
 const IDM_THEME_OCEAN: usize = 1012;
@@ -531,9 +528,7 @@ impl LayeredCanvas {
         aquarium: &Aquarium,
         atlases: &mut GlyphAtlasSet,
         ghost_mode: bool,
-        pass: DepthPass,
-        is_child: bool,
-    ) -> bool {
+    ) {
         let win_origin = POINT {
             x: work.left,
             y: work.top,
@@ -578,17 +573,16 @@ impl LayeredCanvas {
             }
         }
 
-        // 2. Blit every visible glyph matching `pass` across all 5 perspective depth scales
+        // 2. Blit every visible glyph across all 3 perspective depth scales
         self.curr_rects.clear();
         let bits_ptr = self.bits;
         let curr_rects = &mut self.curr_rects;
         let min_alpha = if ghost_mode { 0u8 } else { 1u8 };
 
-        aquarium.emit_draw_commands_for_viewport_pass(
+        aquarium.emit_draw_commands_for_viewport(
             viewport,
             cell_sizes,
             ghost_mode,
-            pass,
             |x, y, text, rgb, alpha, scale_idx| {
                 let char_count = text.chars().count() as i32;
                 if char_count == 0 || alpha == 0 {
@@ -682,7 +676,7 @@ impl LayeredCanvas {
             let info = UPDATELAYEREDWINDOWINFO {
                 cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
                 hdcDst: HDC::default(),
-                pptDst: if is_child { null() } else { &win_origin },
+                pptDst: &win_origin,
                 psize: &win_size,
                 hdcSrc: self.mem_dc,
                 pptSrc: &src_pt,
@@ -699,16 +693,14 @@ impl LayeredCanvas {
                 },
             };
 
-            let present_ok = unsafe { UpdateLayeredWindowIndirect(hwnd, &info).as_bool() };
+            unsafe {
+                let _ = UpdateLayeredWindowIndirect(hwnd, &info);
+            }
             self.force_full_update = false;
-            std::mem::swap(&mut self.prev_rects, &mut self.curr_rects);
-            self.curr_rects.clear();
-            return present_ok;
         }
 
         std::mem::swap(&mut self.prev_rects, &mut self.curr_rects);
         self.curr_rects.clear();
-        true
     }
 }
 
@@ -956,94 +948,17 @@ fn create_procedural_fish_icon() -> HICON {
     }
 }
 
-/// Host window placement for rendering the far/mid aquarium plane BEHIND Desktop icons.
-#[derive(Debug, Clone, Copy)]
-struct BehindIconsHost {
-    parent: HWND,
-    /// On Windows 11 24H2+, `SHELLDLL_DefView` and `WorkerW` are sibling children of `Progman`;
-    /// inserting right after `SHELLDLL_DefView` sandwiches our back canvas cleanly between icons and wallpaper!
-    insert_after: Option<HWND>,
-}
-
-/// Discover the Windows Desktop host behind `SHELLDLL_DefView` (supports both Win11 24H2+ and Win10/23H2).
-unsafe fn find_behind_icons_host() -> Option<BehindIconsHost> {
-    let progman = FindWindowW(w!("Progman"), PCWSTR::null()).ok()?;
-    if progman.is_invalid() {
-        return None;
-    }
-
-    // Undocumented Explorer message that separates the wallpaper `WorkerW` behind desktop icons
-    let mut result = 0usize;
-    let _ = SendMessageTimeoutW(
-        progman,
-        0x052C,
-        WPARAM(0xD),
-        LPARAM(0x1),
-        SMTO_NORMAL,
-        1000,
-        Some(&mut result),
-    );
-
-    // Branch 1: Windows 11 24H2 / 25H2+ (Raised Desktop: Progman directly owns SHELLDLL_DefView & WorkerW)
-    if let Ok(defview) = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
-    {
-        if !defview.is_invalid() {
-            if let Ok(workerw) = FindWindowExW(Some(progman), None, w!("WorkerW"), PCWSTR::null()) {
-                if !workerw.is_invalid() {
-                    return Some(BehindIconsHost {
-                        parent: progman,
-                        insert_after: Some(defview),
-                    });
-                }
-            }
-        }
-    }
-
-    // Branch 2: Windows 10 / Windows 11 23H2 (Classic top-level WorkerW siblings)
-    let mut cur = HWND::default();
-    while let Ok(worker) = FindWindowExW(None, Some(cur), w!("WorkerW"), PCWSTR::null()) {
-        if worker.is_invalid() {
-            break;
-        }
-        if let Ok(defview) =
-            FindWindowExW(Some(worker), None, w!("SHELLDLL_DefView"), PCWSTR::null())
-        {
-            if !defview.is_invalid() {
-                if let Ok(bg_worker) =
-                    FindWindowExW(None, Some(worker), w!("WorkerW"), PCWSTR::null())
-                {
-                    if !bg_worker.is_invalid() {
-                        return Some(BehindIconsHost {
-                            parent: bg_worker,
-                            insert_after: None,
-                        });
-                    }
-                }
-                break;
-            }
-        }
-        cur = worker;
-    }
-
-    None
-}
-
-/// One desktop-level layered viewport per active monitor (sharing the unified `Aquarium`).
-/// When `back_hwnd` + `back_canvas` are present, far/mid planes (`scale 0..=2`) render BEHIND desktop
-/// icons while foreground planes (`scale 3..=4`) render IN FRONT of desktop icons for true 3D depth!
+/// One desktop-level layered viewport window per active monitor (sharing the unified `Aquarium`).
 struct OverlaySurface {
     hwnd: HWND,
     work: RECT,
     canvas: LayeredCanvas,
-    back_hwnd: Option<HWND>,
-    back_canvas: Option<LayeredCanvas>,
 }
 
 impl OverlaySurface {
     fn new(
         hinstance: HINSTANCE,
         desktop_owner: Option<HWND>,
-        behind_host: Option<BehindIconsHost>,
         work: RECT,
         ghost_mode: bool,
         state_ptr: *mut AppState,
@@ -1086,81 +1001,8 @@ impl OverlaySurface {
 
             let canvas = LayeredCanvas::new(width, height, ghost_mode)?;
 
-            // Optionally create a child layered canvas sandwiched behind SHELLDLL_DefView (Desktop icons)
-            let (back_hwnd, back_canvas) = if let Some(host) = behind_host {
-                let mut parent_rect = RECT::default();
-                let _ = GetWindowRect(host.parent, &mut parent_rect);
-                let local_x = work.left - parent_rect.left;
-                let local_y = work.top - parent_rect.top;
-
-                // Create as top-level layered popup first, then reparent into Progman/WorkerW via
-                // SetParent + WS_CHILD — the proven cross-process pattern used on Win10 & Win11 24H2+.
-                let res = CreateWindowExW(
-                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                    SURFACE_CLASS,
-                    w!("ASCII Aquarium Back"),
-                    WS_POPUP | WS_VISIBLE,
-                    local_x,
-                    local_y,
-                    width,
-                    height,
-                    None,
-                    None,
-                    Some(hinstance),
-                    None,
-                );
-                match res {
-                    Ok(bhwnd) => {
-                        let style = (GetWindowLongPtrW(bhwnd, GWL_STYLE) as u32 & !WS_POPUP.0)
-                            | WS_CHILD.0
-                            | WS_VISIBLE.0;
-                        SetWindowLongPtrW(bhwnd, GWL_STYLE, style as isize);
-                        let _ = SetParent(bhwnd, Some(host.parent));
-                        SetWindowLongPtrW(bhwnd, GWLP_USERDATA, state_ptr as isize);
-                        let _ = SetWindowPos(
-                            bhwnd,
-                            host.insert_after.or(Some(HWND_TOP)),
-                            local_x,
-                            local_y,
-                            width,
-                            height,
-                            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-                        );
-                        match LayeredCanvas::new(width, height, true) {
-                            Ok(bcanvas) => (Some(bhwnd), Some(bcanvas)),
-                            Err(_) => {
-                                let _ = DestroyWindow(bhwnd);
-                                (None, None)
-                            }
-                        }
-                    }
-                    Err(_) => (None, None),
-                }
-            } else {
-                (None, None)
-            };
-
-            Ok(Self {
-                hwnd,
-                work,
-                canvas,
-                back_hwnd,
-                back_canvas,
-            })
+            Ok(Self { hwnd, work, canvas })
         }
-    }
-
-    fn disable_back_layer(&mut self) {
-        if let Some(bhwnd) = self.back_hwnd.take() {
-            unsafe {
-                if IsWindow(Some(bhwnd)).as_bool() {
-                    SetWindowLongPtrW(bhwnd, GWLP_USERDATA, 0);
-                    let _ = DestroyWindow(bhwnd);
-                }
-            }
-        }
-        self.back_canvas = None;
-        self.canvas.force_full_update = true;
     }
 
     fn pin_to_bottom(&self) {
@@ -1180,7 +1022,6 @@ impl OverlaySurface {
 
 impl Drop for OverlaySurface {
     fn drop(&mut self) {
-        self.disable_back_layer();
         unsafe {
             if IsWindow(Some(self.hwnd)).as_bool() {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -1208,7 +1049,6 @@ struct AppState {
     ipc: IpcServer,
     tray: TrayIcon,
     ghost_mode: bool,
-    swim_behind_icons: bool,
     click_desktop_to_feed: bool,
     cursor_interact: bool,
     predator_enabled: bool,
@@ -1225,7 +1065,6 @@ impl AppState {
             tank_style: self.tank_style,
             performance: self.performance,
             ghost_mode: self.ghost_mode,
-            swim_behind_icons: self.swim_behind_icons,
             click_desktop_to_feed: self.click_desktop_to_feed,
             cursor_interact: self.cursor_interact,
             predator_enabled: self.predator_enabled,
@@ -1263,18 +1102,12 @@ impl AppState {
             }
         };
 
-        let behind_host = if self.swim_behind_icons {
-            unsafe { find_behind_icons_host() }
-        } else {
-            None
-        };
         let mut active_viewports = Vec::with_capacity(selected_indices.len());
         for mon_idx in selected_indices {
             let mon = self.monitors[mon_idx];
             if let Ok(surface) = OverlaySurface::new(
                 self.hinstance,
                 self.desktop_owner,
-                behind_host,
                 mon.work,
                 self.ghost_mode,
                 self_ptr,
@@ -1341,9 +1174,6 @@ impl AppState {
         self.aquarium.set_theme(theme);
         for surface in &mut self.surfaces {
             surface.canvas.force_full_update = true;
-            if let Some(ref mut b) = surface.back_canvas {
-                b.force_full_update = true;
-            }
         }
         self.save_config();
     }
@@ -1366,12 +1196,6 @@ impl AppState {
                 checked(self.ghost_mode),
                 IDM_TOGGLE_GHOST,
                 w!("Toggle Click-Through (Ghost Mode)"),
-            );
-            let _ = AppendMenuW(
-                menu,
-                checked(self.swim_behind_icons),
-                IDM_TOGGLE_BEHIND_ICONS,
-                w!("Swim Behind Desktop Icons (3D Layers)"),
             );
             let _ = AppendMenuW(
                 menu,
@@ -1608,11 +1432,6 @@ impl AppState {
                 self.set_ghost_mode(!self.ghost_mode);
                 self.save_config();
             }
-            IDM_TOGGLE_BEHIND_ICONS => {
-                self.swim_behind_icons = !self.swim_behind_icons;
-                self.rebuild_surfaces(None, self_ptr);
-                self.save_config();
-            }
             IDM_TOGGLE_CLICK_FEED => {
                 self.click_desktop_to_feed = !self.click_desktop_to_feed;
                 self.save_config();
@@ -1752,40 +1571,12 @@ impl AppState {
 
     fn render_all(&mut self) {
         for surface in &mut self.surfaces {
-            if let (Some(bhwnd), Some(ref mut bcanvas)) = (surface.back_hwnd, &mut surface.back_canvas) {
-                let ok = bcanvas.render_and_present(
-                    bhwnd,
-                    surface.work,
-                    &self.aquarium,
-                    &mut self.atlases,
-                    true,
-                    DepthPass::BehindIcons,
-                    true,
-                );
-                if ok {
-                    let _ = surface.canvas.render_and_present(
-                        surface.hwnd,
-                        surface.work,
-                        &self.aquarium,
-                        &mut self.atlases,
-                        self.ghost_mode,
-                        DepthPass::InFrontOfIcons,
-                        false,
-                    );
-                    continue;
-                }
-                // Automatic graceful fallback if DWM rejects layered child presentation
-                surface.disable_back_layer();
-            }
-
-            let _ = surface.canvas.render_and_present(
+            surface.canvas.render_and_present(
                 surface.hwnd,
                 surface.work,
                 &self.aquarium,
                 &mut self.atlases,
                 self.ghost_mode,
-                DepthPass::All,
-                false,
             );
         }
     }
@@ -2016,7 +1807,6 @@ pub fn run_overlay(
             ipc,
             tray,
             ghost_mode: cfg.ghost_mode,
-            swim_behind_icons: cfg.swim_behind_icons,
             click_desktop_to_feed: cfg.click_desktop_to_feed,
             cursor_interact: cfg.cursor_interact,
             predator_enabled: cfg.predator_enabled,
@@ -2244,10 +2034,6 @@ unsafe extern "system" fn controller_wnd_proc(
 
     if msg == state.taskbar_created_msg && state.taskbar_created_msg != 0 {
         state.tray.register(state.ghost_mode);
-        if state.swim_behind_icons {
-            state.desktop_owner = FindWindowW(w!("Progman"), PCWSTR::null()).ok();
-            state.rebuild_surfaces(None, ptr);
-        }
         return LRESULT(0);
     }
 
@@ -2330,13 +2116,8 @@ unsafe extern "system" fn surface_wnd_proc(
         }
         WM_WINDOWPOSCHANGING => {
             if lparam.0 != 0 {
-                // Only pin top-level front overlay surfaces to HWND_BOTTOM; never push child back
-                // surfaces below the WorkerW wallpaper inside Progman!
-                let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-                if (style & WS_CHILD.0) == 0 {
-                    let wp = &mut *(lparam.0 as *mut WINDOWPOS);
-                    wp.hwndInsertAfter = HWND_BOTTOM;
-                }
+                let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                wp.hwndInsertAfter = HWND_BOTTOM;
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
