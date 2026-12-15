@@ -48,11 +48,25 @@ pub enum DayNightMode {
 pub enum TankStyle {
     /// Complete reef ecosystem (schools, showcase fish, shark, jellyfish, crab, kelp clusters).
     FullEcosystem,
-    /// Calm minimal showcase (~6 showcase fish across 3D depth, sparse kelp, translucent bubbles).
+    /// Calm minimal mode featuring flowing silk-ribbon fish schools + Betta & Koi, sparse kelp, translucent bubbles.
     ZenMinimal,
 }
 
 impl TankStyle {
+    #[inline]
+    pub fn includes_species(self, species: FishSpecies) -> bool {
+        match self {
+            TankStyle::FullEcosystem => true,
+            TankStyle::ZenMinimal => matches!(
+                species,
+                FishSpecies::Minnow
+                    | FishSpecies::StarTetra
+                    | FishSpecies::Betta
+                    | FishSpecies::FancyKoi
+            ),
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             TankStyle::FullEcosystem => "full",
@@ -1775,9 +1789,15 @@ impl Aquarium {
             let pref_band_top = safe_top + water_h * profile.depth_min;
             let pref_band_bot = (safe_top + water_h * profile.depth_max).max(pref_band_top + 24.0);
 
+            let is_zen = self.tank_style == TankStyle::ZenMinimal;
+
             // 1. Flocking & school avoidance tuned per species profile
             let is_schooler = profile.is_schooling;
-            let neighbor_radius = profile.neighbor_radius;
+            let neighbor_radius = if is_zen && is_schooler {
+                profile.neighbor_radius * 1.25
+            } else {
+                profile.neighbor_radius
+            };
             let sep_radius = profile.separation_radius;
             let neighbor_r2 = neighbor_radius * neighbor_radius;
 
@@ -1797,6 +1817,9 @@ impl Aquarium {
                     continue;
                 }
                 let other = &self.fishes[j];
+                if is_zen && !self.tank_style.includes_species(other.species) {
+                    continue;
+                }
                 let dx = fx - other.x;
                 let dy = fy - other.y;
                 let dist_sq = dx * dx + dy * dy;
@@ -1834,8 +1857,9 @@ impl Aquarium {
             if school_neighbors > 0.0 {
                 let avg_vx = ali_x / school_neighbors;
                 let avg_vy = ali_y / school_neighbors;
-                let ali_w = profile.alignment_weight;
-                let coh_w = profile.cohesion_weight;
+                let zen_school_boost = if is_zen && is_schooler { 1.42 } else { 1.0 };
+                let ali_w = profile.alignment_weight * zen_school_boost;
+                let coh_w = profile.cohesion_weight * if is_zen && is_schooler { 1.32 } else { 1.0 };
                 steer_x += (avg_vx - fvx) * ali_w;
                 steer_y += (avg_vy - fvy) * (ali_w * 0.85);
 
@@ -1854,34 +1878,44 @@ impl Aquarium {
                     if school_dir.abs() > 0.2 {
                         me.preferred_dir_x = if school_dir >= 0.0 { 1.0 } else { -1.0 };
                     }
-                    me.preferred_y += (school_y - me.preferred_y) * (1.2 * dt).min(1.0);
-                    me.preferred_z += (school_z - me.preferred_z) * (0.9 * dt).min(1.0);
+                    let y_sync = if is_zen { 2.0 } else { 1.2 };
+                    let z_sync = if is_zen { 1.55 } else { 0.9 };
+                    me.preferred_y += (school_y - me.preferred_y) * (y_sync * dt).min(1.0);
+                    me.preferred_z += (school_z - me.preferred_z) * (z_sync * dt).min(1.0);
                 }
             }
 
-            // 1b. Predator avoidance — species-tuned fear radius & scatter reflex
+            // Gentle ribbon-like current undulation for schools in Zen Minimal mode
+            if is_zen && is_schooler {
+                let ribbon_wave = (self.time * 0.65 + fx * 0.0024).sin();
+                steer_y += ribbon_wave * 26.0;
+            }
+
+            // 1b. Predator avoidance — species-tuned fear radius & scatter reflex (disabled in Zen Minimal)
             let mut fleeing = false;
-            let fear_r = profile.fear_radius;
-            let fear_r2 = fear_r * fear_r;
-            for pred in &self.predators {
-                let dx = fx - pred.x;
-                let dy = fy - pred.y;
-                let d2 = dx * dx + dy * dy;
-                if d2 < fear_r2 {
-                    fleeing = true;
-                    let dist = d2.sqrt().max(1.0);
-                    let urgency = ((fear_r - dist) / fear_r).clamp(0.25, 1.0);
-                    let nx = dx / dist;
-                    let ny = dy / dist;
-                    let fan_sign = if (i & 1) == 0 { 1.0 } else { -1.0 };
-                    let scatter_x = nx - ny * 0.35 * fan_sign;
-                    let scatter_y = ny + nx * 0.35 * fan_sign;
-                    let burst = profile.flee_burst * urgency;
-                    steer_x += scatter_x * burst;
-                    steer_y += scatter_y * burst;
-                    self.fishes[i].panic_timer = self.fishes[i].panic_timer.max(1.25 * urgency);
-                    if scatter_x.abs() > 0.15 {
-                        self.fishes[i].preferred_dir_x = if scatter_x >= 0.0 { 1.0 } else { -1.0 };
+            if !is_zen {
+                let fear_r = profile.fear_radius;
+                let fear_r2 = fear_r * fear_r;
+                for pred in &self.predators {
+                    let dx = fx - pred.x;
+                    let dy = fy - pred.y;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < fear_r2 {
+                        fleeing = true;
+                        let dist = d2.sqrt().max(1.0);
+                        let urgency = ((fear_r - dist) / fear_r).clamp(0.25, 1.0);
+                        let nx = dx / dist;
+                        let ny = dy / dist;
+                        let fan_sign = if (i & 1) == 0 { 1.0 } else { -1.0 };
+                        let scatter_x = nx - ny * 0.35 * fan_sign;
+                        let scatter_y = ny + nx * 0.35 * fan_sign;
+                        let burst = profile.flee_burst * urgency;
+                        steer_x += scatter_x * burst;
+                        steer_y += scatter_y * burst;
+                        self.fishes[i].panic_timer = self.fishes[i].panic_timer.max(1.25 * urgency);
+                        if scatter_x.abs() > 0.15 {
+                            self.fishes[i].preferred_dir_x = if scatter_x >= 0.0 { 1.0 } else { -1.0 };
+                        }
                     }
                 }
             }
@@ -2012,7 +2046,8 @@ impl Aquarium {
             }
 
             let depth_speed = 0.58 + fish.z * 0.68;
-            let mood_speed = if celebrating { 1.25 } else { lighting.speed_mult };
+            let zen_calm = if is_zen { 0.82 } else { 1.0 };
+            let mood_speed = (if celebrating { 1.25 } else { lighting.speed_mult }) * zen_calm;
 
             if !chasing_food && !fleeing {
                 // Burst-and-glide cadence synced to half the spine wave cycle
@@ -2475,7 +2510,7 @@ impl Aquarium {
         }
 
         for fish in &self.fishes {
-            if (is_zen && fish.species.is_schooling())
+            if !self.tank_style.includes_species(fish.species)
                 || z_to_scale_idx(fish.z) != 0
                 || fish.x < vp.left - margin_cull
                 || fish.x > vp.right + margin_cull
@@ -2488,7 +2523,7 @@ impl Aquarium {
 
         // ==================== PLANE 1: MID-FAR (13px) ====================
         for fish in &self.fishes {
-            if (is_zen && fish.species.is_schooling())
+            if !self.tank_style.includes_species(fish.species)
                 || z_to_scale_idx(fish.z) != 1
                 || fish.x < vp.left - margin_cull
                 || fish.x > vp.right + margin_cull
@@ -2581,7 +2616,7 @@ impl Aquarium {
         }
 
         for fish in &self.fishes {
-            if (is_zen && fish.species.is_schooling())
+            if !self.tank_style.includes_species(fish.species)
                 || z_to_scale_idx(fish.z) != 2
                 || fish.x < vp.left - margin_cull
                 || fish.x > vp.right + margin_cull
@@ -2628,7 +2663,7 @@ impl Aquarium {
 
         // ==================== PLANE 3: MID-NEAR (19px) ====================
         for fish in &self.fishes {
-            if (is_zen && fish.species.is_schooling())
+            if !self.tank_style.includes_species(fish.species)
                 || z_to_scale_idx(fish.z) != 3
                 || fish.x < vp.left - margin_cull
                 || fish.x > vp.right + margin_cull
@@ -2664,7 +2699,7 @@ impl Aquarium {
         }
 
         for fish in &self.fishes {
-            if (is_zen && fish.species.is_schooling())
+            if !self.tank_style.includes_species(fish.species)
                 || z_to_scale_idx(fish.z) < 4
                 || fish.x < vp.left - margin_cull
                 || fish.x > vp.right + margin_cull
@@ -3602,13 +3637,17 @@ mod tests {
         assert!(saw_circle_bubble, "Aged bubble should emit thin circle glyph '○'");
 
         aq.set_tank_style(TankStyle::ZenMinimal);
+        assert!(TankStyle::ZenMinimal.includes_species(FishSpecies::Minnow));
+        assert!(TankStyle::ZenMinimal.includes_species(FishSpecies::StarTetra));
+        assert!(TankStyle::ZenMinimal.includes_species(FishSpecies::Betta));
+        assert!(!TankStyle::ZenMinimal.includes_species(FishSpecies::ReefTang));
         let mut zen_glyphs = 0usize;
         aq.emit_draw_commands_for_viewport(vp, cell_sizes, true, |_x, _y, _text, _rgb, _alpha, _scale| {
             zen_glyphs += 1;
         });
         assert!(
-            zen_glyphs > 20 && zen_glyphs * 2 < full_glyphs,
-            "ZenMinimal ({zen_glyphs}) should cut clutter by more than half vs FullEcosystem ({full_glyphs})"
+            zen_glyphs > 30 && zen_glyphs * 10 < full_glyphs * 7,
+            "ZenMinimal ({zen_glyphs}) should reduce visual clutter vs FullEcosystem ({full_glyphs}) while keeping flowing schools"
         );
     }
 }
