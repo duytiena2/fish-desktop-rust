@@ -6,15 +6,14 @@
 
 1. **Cửa sổ Layered Win32 & Tối ưu Máy Cấu Hình Thấp (Smooth 60 FPS / Eco 30 FPS):**
    - **Hồ cá hợp nhất xuyên đa màn hình (Unified Multi-Monitor Tank):** mặc định gộp tất cả màn hình thành 1 đại dương dùng chung — cá, đàn cá, cá mập, rùa biển và cá voi banner bơi xuyên mượt từ màn hình này sang màn hình kia; hoặc chọn riêng từng màn hình trong `Display`.
-   - **Luôn ở tầng nền Desktop** (`Progman`-owned + `HWND_BOTTOM`, không dùng `WS_EX_TOPMOST`): bơi phía sau toàn bộ cửa sổ đang mở, click xuyên qua (`Ghost Mode`) và không bị ẩn khi nhấn `Win + D`.
-   - **Smart Occlusion Auto-Throttle:** khi cửa sổ ứng dụng phóng to/fullscreen che kín màn hình, app tự hạ nhịp xuống ~5 FPS để CPU gần như **0%**, và lập tức bật lại tốc độ mượt khi thấy lại Desktop.
+   - **Luôn ở tầng nền Desktop** (`Progman`-owned + `HWND_BOTTOM`, không dùng `WS_EX_TOPMOST`): bơi phía sau toàn bộ cửa sổ đang mở, click xuyên qua (`Ghost Mode`), không bị ẩn và không giật khi nhấn `Win + D` nhờ nhịp timer `15ms` ổn định + `smoothed_dt`.
+   - **Tank Style (`Full Ecosystem` vs `Zen Minimal`):** chuyển nhanh từ System Tray giữa hệ sinh thái đầy đủ (bọt khí mỏng trong suốt, rong biển 3 cụm tự nhiên, 1 cua đáy) hoặc chế độ tối giản tĩnh lặng chỉ giữ ~6 loài cá đẹp bơi 3D.
    - **Eco Mode (30 FPS) vs Smooth Mode (60 FPS):** chuyển ngay từ System Tray hoặc cờ `--eco` / `--smooth`.
    - **Lưu cấu hình & Khởi động cùng Windows:** tự lưu thiết lập tại `%APPDATA%\AsciiAquarium\config.ini`, có tùy chọn `Start with Windows` (Registry `HKCU\...\Run`).
 
 2. **Hệ sinh thái 7 Loài Cá Đa Sắc + Wildlife (`src/species/` + `src/wildlife.rs`):**
    - **Per-Character Multicolor Mask:** mỗi loài có màu riêng cho thân, vảy/mang, vây và mắt (Koi Kohaku trắng–đỏ cam, Blue Tang xanh dương–đuôi vàng, Betta xanh ngọc–đuôi voan tím hồng, Neon Tetra xanh–đỏ–vàng, Cá Mập xám thép chuyển mắt/thân đỏ khi săn mồi, cùng biến thể **Shiny** hiếm lấp lánh).
-   - **Chiều sâu 3 lớp (Z-Depth Parallax):** lớp Xa (mờ dịu, chậm), Giữa, và Gần (sáng rõ, nổi bật).
-   - **Vật lý bơi hữu cơ:** sóng uốn thân theo từng ký tự, chuỗi đốt sống bám quỹ đạo (`spine_y`), nghiêng thân theo hướng leo/lặn (`pitch`), quay đầu co ngang giả lập 3D, nhịp đập đuôi–lướt (`burst-and-glide`).
+   - **Chiều sâu 3D thật (5 bậc phối cảnh + 3D Yaw & FABRIK Spine):** cá và cá mập có góc phương vị 3D `yaw` và chuỗi đốt sống 3D (`spine_x/y/z`) giúp thân cá cong vòng ra xa/lại gần đúng phối cảnh, thu nhỏ dần qua 5 bậc font (`10 / 13 / 16 / 19 / 23px`) kèm sương mù nước (`water_haze`) và sắp lớp Z từng ký tự.
    - **Tương tác chuột & Cho ăn:**
      - Click trực tiếp lên nền Desktop trống (hoặc `Ctrl + Alt + F`) để thả thức ăn; cá lao lên đớp mồi kèm chữ nổi `*chomp*`, `*crunch*`, `gulp`, `*snap*`, nuôi lớn (`*grown!*`) và thưởng cá `*shiny!*`.
      - Rê chuột qua nền Desktop trống: đàn `Minnow`/`StarTetra` rẽ đàn né nhẹ như gợn nước, còn `Classic`/`Koi`/`Betta` tò mò bơi lại gần.
@@ -76,6 +75,6 @@ cargo build --release
 .\target\release\ascii-aquarium.exe --send "err: clippy failed"
 .\target\release\ascii-aquarium.exe --send "break: rest your eyes"
 
-# Xuất ảnh snapshot kiểm chứng hình ảnh (day | night | celebrate | error)
-.\target\release\ascii-aquarium.exe --snapshot preview.bmp --mode night --theme ocean
+# Xuất ảnh snapshot kiểm chứng hình ảnh (day | night | zen | celebrate | error)
+.\target\release\ascii-aquarium.exe --snapshot preview.bmp --mode zen --theme ocean
 ```

@@ -64,7 +64,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_VISIBLE,
 };
 
-use crate::aquarium::{Aquarium, DayNightMode, Rgb, Theme, ViewportRect};
+use crate::aquarium::{Aquarium, DayNightMode, Rgb, TankStyle, Theme, ViewportRect};
 use crate::config::{autostart, AppConfig, PerformanceMode};
 use crate::ipc::IpcServer;
 
@@ -89,6 +89,8 @@ const IDM_DAYNIGHT_DAY: usize = 1016;
 const IDM_DAYNIGHT_NIGHT: usize = 1017;
 const IDM_PERF_SMOOTH: usize = 1018;
 const IDM_PERF_ECO: usize = 1019;
+const IDM_STYLE_FULL: usize = 1025;
+const IDM_STYLE_ZEN: usize = 1026;
 const IDM_TEST_ALERT_OK: usize = 1021;
 const IDM_TEST_ALERT_ERR: usize = 1022;
 const IDM_TEST_BREAK_TURTLE: usize = 1023;
@@ -268,8 +270,9 @@ impl GlyphAtlas {
                 let _ = atlas.glyph_mask(byte as char);
             }
             for ch in [
-                '°', 'º', '·', '•', '◉', '╭', '╮', '╰', '╯', '─', '═', '├', '┤', '╱', '╲', '◢',
-                '◣', '◤', '◥', '◀', '▶', '◁', '▷', '◂', '▸', '≈', '«', '»', '‹', '›', '▁', '▔',
+                '°', 'º', '·', '•', '◦', '○', '◉', '╭', '╮', '╰', '╯', '─', '═', '├', '┤', '╱',
+                '╲', '◢', '◣', '◤', '◥', '◀', '▶', '◁', '▷', '◂', '▸', '≈', '«', '»', '‹', '›',
+                '▁', '▔',
             ] {
                 let _ = atlas.glyph_mask(ch);
             }
@@ -588,9 +591,14 @@ impl LayeredCanvas {
                 let atlas = atlases.level_mut(scale_idx);
                 let cw = atlas.cell_w;
                 let ch = atlas.cell_h;
-                // Skip drop shadow on far background planes (scales 0..=1) & tiny ambient motes:
-                // makes background depth softer AND cuts blit work by ~35%!
-                let draw_shadow = scale_idx >= 2 && text != "·" && text != "." && text != "°";
+                // Skip drop shadow on far background planes (scales 0..=1), ambient motes, and translucent bubbles:
+                // makes bubbles airy & background depth softer while cutting blit work by ~35%!
+                let draw_shadow = scale_idx >= 2
+                    && text != "·"
+                    && text != "."
+                    && text != "°"
+                    && text != "◦"
+                    && text != "○";
                 let (shadow_off, shadow_factor) = if scale_idx >= 4 {
                     (2, 164u32) // closest foreground pop-out shadow
                 } else if scale_idx == 3 {
@@ -1034,6 +1042,7 @@ struct AppState {
     aquarium: Aquarium,
     atlases: GlyphAtlasSet,
     theme: Theme,
+    tank_style: TankStyle,
     performance: PerformanceMode,
     day_night_mode: DayNightMode,
     pomodoro_enabled: bool,
@@ -1053,6 +1062,7 @@ impl AppState {
     fn save_config(&self) {
         let cfg = AppConfig {
             theme: self.theme,
+            tank_style: self.tank_style,
             performance: self.performance,
             ghost_mode: self.ghost_mode,
             click_desktop_to_feed: self.click_desktop_to_feed,
@@ -1116,6 +1126,7 @@ impl AppState {
             self.aquarium.reconfigure_viewports(active_viewports);
         }
         self.aquarium.set_theme(self.theme);
+        self.aquarium.set_tank_style(self.tank_style);
         self.aquarium.set_day_night_mode(self.day_night_mode);
         self.aquarium.set_local_hour(current_local_hour_f32());
         self.aquarium.set_predator_enabled(self.predator_enabled);
@@ -1239,6 +1250,28 @@ impl AppState {
                     MF_POPUP,
                     theme_menu.0 as usize,
                     w!("Switch Theme"),
+                );
+            }
+
+            // Tank Style submenu (Full Ecosystem vs Zen Minimal)
+            if let Ok(style_menu) = CreatePopupMenu() {
+                let _ = AppendMenuW(
+                    style_menu,
+                    checked(self.tank_style == TankStyle::FullEcosystem),
+                    IDM_STYLE_FULL,
+                    w!("Full Ecosystem"),
+                );
+                let _ = AppendMenuW(
+                    style_menu,
+                    checked(self.tank_style == TankStyle::ZenMinimal),
+                    IDM_STYLE_ZEN,
+                    w!("Zen Minimal (Calm & Clean)"),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    style_menu.0 as usize,
+                    w!("Tank Style"),
                 );
             }
 
@@ -1419,6 +1452,22 @@ impl AppState {
             IDM_THEME_MATRIX => self.set_theme(Theme::MatrixGreen),
             IDM_THEME_AMBER => self.set_theme(Theme::AmberTerminal),
             IDM_THEME_OCEAN => self.set_theme(Theme::OceanCyan),
+            IDM_STYLE_FULL => {
+                self.tank_style = TankStyle::FullEcosystem;
+                self.aquarium.set_tank_style(self.tank_style);
+                for surface in &mut self.surfaces {
+                    surface.canvas.force_full_update = true;
+                }
+                self.save_config();
+            }
+            IDM_STYLE_ZEN => {
+                self.tank_style = TankStyle::ZenMinimal;
+                self.aquarium.set_tank_style(self.tank_style);
+                for surface in &mut self.surfaces {
+                    surface.canvas.force_full_update = true;
+                }
+                self.save_config();
+            }
             IDM_DAYNIGHT_AUTO => {
                 self.day_night_mode = DayNightMode::Auto;
                 self.aquarium.set_day_night_mode(self.day_night_mode);
@@ -1729,6 +1778,7 @@ pub fn run_overlay(
             .collect();
         let mut aquarium = Aquarium::new_with_viewports(initial_viewports, base_seed);
         aquarium.set_theme(initial_theme);
+        aquarium.set_tank_style(cfg.tank_style);
         aquarium.set_day_night_mode(cfg.day_night_mode);
         aquarium.set_local_hour(current_local_hour_f32());
         aquarium.set_cursor_interact(cfg.cursor_interact);
@@ -1750,6 +1800,7 @@ pub fn run_overlay(
             aquarium,
             atlases,
             theme: initial_theme,
+            tank_style: cfg.tank_style,
             performance: initial_perf,
             day_night_mode: cfg.day_night_mode,
             pomodoro_enabled: cfg.pomodoro_enabled,
@@ -1814,6 +1865,10 @@ pub fn render_snapshot_bmp(out_path: &str, theme: Theme, mode: &str) -> Result<(
     aq.spawn_shiny_fish();
 
     match mode {
+        "zen" => {
+            aq.set_day_night_mode(DayNightMode::AlwaysDay);
+            aq.set_tank_style(TankStyle::ZenMinimal);
+        }
         "night" => {
             aq.set_day_night_mode(DayNightMode::AlwaysNight);
             aq.trigger_break_turtle(Some("rest your eyes & hydrate"));
@@ -1880,6 +1935,12 @@ pub fn render_snapshot_bmp(out_path: &str, theme: Theme, mode: &str) -> Result<(
             let atlas = atlases.level_mut(scale_idx);
             let cw = atlas.cell_w;
             let ch = atlas.cell_h;
+            let draw_shadow = scale_idx >= 2
+                && text != "·"
+                && text != "."
+                && text != "°"
+                && text != "◦"
+                && text != "○";
             let (shadow_off, shadow_factor) = match scale_idx {
                 0 | 1 => (1, 56u32),
                 2 => (1, 130u32),
@@ -1893,19 +1954,21 @@ pub fn render_snapshot_bmp(out_path: &str, theme: Theme, mode: &str) -> Result<(
                 }
                 let gx = x + (idx as i32) * cw;
                 let mask = atlas.glyph_mask(glyph_ch);
-                blit_mask_premul(
-                    &mut pixels,
-                    w,
-                    h,
-                    gx + shadow_off,
-                    y + shadow_off,
-                    cw,
-                    ch,
-                    mask,
-                    (0, 0, 0),
-                    shadow_alpha,
-                    255,
-                );
+                if draw_shadow {
+                    blit_mask_premul(
+                        &mut pixels,
+                        w,
+                        h,
+                        gx + shadow_off,
+                        y + shadow_off,
+                        cw,
+                        ch,
+                        mask,
+                        (0, 0, 0),
+                        shadow_alpha,
+                        255,
+                    );
+                }
                 blit_mask_premul(&mut pixels, w, h, gx, y, cw, ch, mask, rgb, alpha, 255);
             }
         },

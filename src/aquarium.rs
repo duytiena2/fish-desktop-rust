@@ -43,6 +43,32 @@ pub enum DayNightMode {
     AlwaysNight,
 }
 
+/// Visual density preset selectable from the system tray menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TankStyle {
+    /// Complete reef ecosystem (schools, showcase fish, shark, jellyfish, crab, kelp clusters).
+    FullEcosystem,
+    /// Calm minimal showcase (~6 showcase fish across 3D depth, sparse kelp, translucent bubbles).
+    ZenMinimal,
+}
+
+impl TankStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TankStyle::FullEcosystem => "full",
+            TankStyle::ZenMinimal => "zen",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" | "ecosystem" | "default" => Some(TankStyle::FullEcosystem),
+            "zen" | "minimal" | "calm" => Some(TankStyle::ZenMinimal),
+            _ => None,
+        }
+    }
+}
+
 /// Resolved ambient lighting parameters for the current hour of day.
 #[derive(Debug, Clone, Copy)]
 pub struct DayLighting {
@@ -420,7 +446,7 @@ pub struct Seaweed {
     pub depth_layer: u8,
 }
 
-/// Rising water bubble (`·`, `°`, `o`, `O`).
+/// Rising water bubble (`·`, `°`, `◦`, `○`).
 #[derive(Debug, Clone)]
 pub struct Bubble {
     pub x: f32,
@@ -558,6 +584,7 @@ pub struct Aquarium {
     world_bottom: f32,
     time: f32,
     theme: Theme,
+    tank_style: TankStyle,
     rng: Rng,
     fishes: Vec<Fish>,
     predators: Vec<Predator>,
@@ -619,6 +646,7 @@ impl Aquarium {
             world_bottom: wb,
             time: 0.0,
             theme: Theme::OceanCyan,
+            tank_style: TankStyle::FullEcosystem,
             rng: Rng::new(seed),
             fishes: Vec::with_capacity(48),
             predators: Vec::with_capacity(2),
@@ -915,34 +943,46 @@ impl Aquarium {
 
     fn rebuild_seaweeds(&mut self) {
         self.seaweeds.clear();
+        // Organic seabed layout: 3 spaced kelp clusters per monitor with wide open water gaps
+        // between them instead of an evenly spaced "fence" across the taskbar.
+        const CLUSTERS: [(f32, usize); 3] = [(0.17, 3), (0.60, 3), (0.87, 2)];
+
         for &vp in &self.viewports {
-            let count = ((vp.width() / 125.0) as usize).clamp(7, 20);
-            let spacing = vp.width() / (count as f32 + 1.0);
             let base_y = vp.bottom - 6.0;
-            for i in 0..count {
-                let jitter = self.rng.range_f32(-spacing * 0.28, spacing * 0.28);
-                let x = (vp.left + spacing * (i as f32 + 1.0) + jitter)
-                    .clamp(vp.left + 24.0, vp.right - 48.0);
-                // 3-tier seaweeds: distant hazy stalks (0), mid stalks (1), foreground framing stalks (2)
-                let depth_layer = match i % 5 {
-                    0 | 3 => 0u8,
-                    2 => 2u8,
-                    _ => 1u8,
-                };
-                let segments = match depth_layer {
-                    0 => self.rng.range_usize(4, 7),
-                    1 => self.rng.range_usize(5, 8),
-                    _ => self.rng.range_usize(4, 7),
-                };
-                self.seaweeds.push(Seaweed {
-                    x,
-                    base_y,
-                    segments,
-                    phase: self.rng.range_f32(0.0, TAU),
-                    freq: self.rng.range_f32(1.1, 2.1),
-                    double_strand: depth_layer > 0 && (self.rng.next_u64() & 1 == 0),
-                    depth_layer,
-                });
+            let vw = vp.width();
+            for (c_idx, &(center_ratio, stalks)) in CLUSTERS.iter().enumerate() {
+                let cluster_center = vp.left + vw * center_ratio;
+                let spread = (vw * 0.032).clamp(24.0, 56.0);
+                for s in 0..stalks {
+                    let offset_norm = if stalks <= 1 {
+                        0.0
+                    } else {
+                        (s as f32 / (stalks - 1) as f32) * 2.0 - 1.0
+                    };
+                    let jitter = self.rng.range_f32(-10.0, 10.0);
+                    let x = (cluster_center + offset_norm * spread + jitter)
+                        .clamp(vp.left + 28.0, vp.right - 48.0);
+                    // Mix depth tiers inside each cluster (background, mid, and occasional foreground)
+                    let depth_layer = match (c_idx + s) % 4 {
+                        0 => 0u8,
+                        3 => 2u8,
+                        _ => 1u8,
+                    };
+                    let segments = match depth_layer {
+                        0 => self.rng.range_usize(4, 7),
+                        1 => self.rng.range_usize(5, 8),
+                        _ => self.rng.range_usize(4, 6),
+                    };
+                    self.seaweeds.push(Seaweed {
+                        x,
+                        base_y,
+                        segments,
+                        phase: self.rng.range_f32(0.0, TAU),
+                        freq: self.rng.range_f32(1.05, 1.95),
+                        double_strand: depth_layer == 1 && s == 1 && (self.rng.next_u64() & 1 == 0),
+                        depth_layer,
+                    });
+                }
             }
         }
     }
@@ -951,27 +991,21 @@ impl Aquarium {
         self.crabs.clear();
         self.planktons.clear();
         for &vp in &self.viewports {
-            let crab_count = if vp.width() >= 1400.0 { 2 } else { 1 };
-            for c in 0..crab_count {
-                let ratio = if crab_count == 1 {
-                    0.5
-                } else {
-                    0.26 + 0.48 * (c as f32)
-                };
-                let x = (vp.left + vp.width() * ratio).clamp(vp.left + 80.0, vp.right - 100.0);
-                let dir = if (self.rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
-                self.crabs.push(BottomCrab {
-                    x,
-                    base_y: vp.bottom - 10.0,
-                    vx: dir * self.rng.range_f32(18.0, 30.0),
-                    min_x: vp.left + 48.0,
-                    max_x: (vp.right - 96.0).max(vp.left + 80.0),
-                    state_timer: self.rng.range_f32(2.0, 6.0),
-                    paused: false,
-                    anim_timer: 0.0,
-                    anim_frame: 0,
-                });
-            }
+            // Keep one charming bottom crab per monitor so the taskbar stays uncluttered
+            let ratio = self.rng.range_f32(0.38, 0.62);
+            let x = (vp.left + vp.width() * ratio).clamp(vp.left + 80.0, vp.right - 100.0);
+            let dir = if (self.rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
+            self.crabs.push(BottomCrab {
+                x,
+                base_y: vp.bottom - 10.0,
+                vx: dir * self.rng.range_f32(18.0, 30.0),
+                min_x: vp.left + 48.0,
+                max_x: (vp.right - 96.0).max(vp.left + 80.0),
+                state_timer: self.rng.range_f32(2.0, 6.0),
+                paused: false,
+                anim_timer: 0.0,
+                anim_frame: 0,
+            });
 
             // Lightweight ambient plankton motes showing gentle ocean current
             let mote_count = ((vp.width() / 120.0) as usize).clamp(8, 18);
@@ -993,6 +1027,10 @@ impl Aquarium {
 
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+    }
+
+    pub fn set_tank_style(&mut self, style: TankStyle) {
+        self.tank_style = style;
     }
 
     pub fn set_day_night_mode(&mut self, mode: DayNightMode) {
@@ -2263,6 +2301,7 @@ impl Aquarium {
         let vh = vp.height();
         let margin_cull = 220.0_f32;
         let (mid_cw, mid_ch) = cell_sizes[2];
+        let is_zen = self.tank_style == TankStyle::ZenMinimal;
 
         let emit_seaweed_layer = |layer: u8, emit: &mut F| {
             let (scale_idx, z_val, alpha_main, alpha_sub) = match layer {
@@ -2275,8 +2314,12 @@ impl Aquarium {
             let sw_tip =
                 apply_depth_haze_z(lighting.apply(palette.seaweed_tip, false), haze_rgb, z_val);
 
-            for sw in &self.seaweeds {
-                if sw.depth_layer != layer || sw.x < vp.left - 48.0 || sw.x > vp.right + 48.0 {
+            for (sw_idx, sw) in self.seaweeds.iter().enumerate() {
+                if (is_zen && (sw_idx % 3 != 0))
+                    || sw.depth_layer != layer
+                    || sw.x < vp.left - 48.0
+                    || sw.x > vp.right + 48.0
+                {
                     continue;
                 }
                 for seg in 0..sw.segments {
@@ -2312,7 +2355,7 @@ impl Aquarium {
                     };
                     emit(px, py, glyph, color, alpha_main, scale_idx);
 
-                    if sw.double_strand && seg + 1 < sw.segments {
+                    if !is_zen && sw.double_strand && seg + 1 < sw.segments {
                         let glyph2 = if sway > 0.0 { "(" } else { ")" };
                         let px2 = px + (cw * 0.92).round() as i32;
                         emit(px2, py + 2, glyph2, sw_main, alpha_sub, scale_idx);
@@ -2322,6 +2365,9 @@ impl Aquarium {
         };
 
         let emit_predators_on_plane = |plane: usize, emit: &mut F| {
+            if is_zen {
+                return;
+            }
             for pred in &self.predators {
                 if z_to_scale_idx(pred.z) != plane
                     || pred.x < vp.left - margin_cull
@@ -2379,7 +2425,8 @@ impl Aquarium {
 
         // ==================== PLANE 0: DEEPEST FAR BACKGROUND (10px) ====================
         for mote in &self.planktons {
-            if mote.depth_layer != 0
+            if (is_zen && !mote.bright)
+                || mote.depth_layer != 0
                 || mote.x < vp.left - 12.0
                 || mote.x > vp.right + 12.0
                 || mote.y < vp.top - 12.0
@@ -2397,36 +2444,42 @@ impl Aquarium {
 
         let jelly_far_color = apply_depth_haze_z(lighting.apply(palette.jellyfish, true), haze_rgb, 0.12);
         let jelly_mid_color = lighting.apply(palette.jellyfish, true);
-        for (j_idx, jelly) in self.jellyfishes.iter().enumerate() {
-            if (j_idx & 1) != 0 || jelly.x < vp.left - margin_cull || jelly.x > vp.right + margin_cull {
-                continue;
-            }
-            let frame_idx = if jelly.pulse_phase < 1.6 {
-                1
-            } else if jelly.pulse_phase < 3.9 {
-                2
-            } else {
-                0
-            };
-            let lines = Jellyfish::FRAMES[frame_idx];
-            let base_x = (jelly.x - ox).round() as i32;
-            let base_y = (jelly.y - oy).round() as i32;
-            let (_, far_ch) = cell_sizes[0];
-            for (row, &line) in lines.iter().enumerate() {
-                let alpha = if row < 2 { 130 } else { 100 };
-                emit(
-                    base_x,
-                    base_y + (row as f32 * far_ch).round() as i32,
-                    line,
-                    jelly_far_color,
-                    alpha,
-                    0,
-                );
+        if !is_zen {
+            for (j_idx, jelly) in self.jellyfishes.iter().enumerate() {
+                if (j_idx & 1) != 0 || jelly.x < vp.left - margin_cull || jelly.x > vp.right + margin_cull {
+                    continue;
+                }
+                let frame_idx = if jelly.pulse_phase < 1.6 {
+                    1
+                } else if jelly.pulse_phase < 3.9 {
+                    2
+                } else {
+                    0
+                };
+                let lines = Jellyfish::FRAMES[frame_idx];
+                let base_x = (jelly.x - ox).round() as i32;
+                let base_y = (jelly.y - oy).round() as i32;
+                let (_, far_ch) = cell_sizes[0];
+                for (row, &line) in lines.iter().enumerate() {
+                    let alpha = if row < 2 { 130 } else { 100 };
+                    emit(
+                        base_x,
+                        base_y + (row as f32 * far_ch).round() as i32,
+                        line,
+                        jelly_far_color,
+                        alpha,
+                        0,
+                    );
+                }
             }
         }
 
         for fish in &self.fishes {
-            if z_to_scale_idx(fish.z) != 0 || fish.x < vp.left - margin_cull || fish.x > vp.right + margin_cull {
+            if (is_zen && fish.species.is_schooling())
+                || z_to_scale_idx(fish.z) != 0
+                || fish.x < vp.left - margin_cull
+                || fish.x > vp.right + margin_cull
+            {
                 continue;
             }
             emit_fish_entity(fish, self.time, ox, oy, cell_sizes, theme_idx, lighting, haze_rgb, &mut emit);
@@ -2435,7 +2488,11 @@ impl Aquarium {
 
         // ==================== PLANE 1: MID-FAR (13px) ====================
         for fish in &self.fishes {
-            if z_to_scale_idx(fish.z) != 1 || fish.x < vp.left - margin_cull || fish.x > vp.right + margin_cull {
+            if (is_zen && fish.species.is_schooling())
+                || z_to_scale_idx(fish.z) != 1
+                || fish.x < vp.left - margin_cull
+                || fish.x > vp.right + margin_cull
+            {
                 continue;
             }
             emit_fish_entity(fish, self.time, ox, oy, cell_sizes, theme_idx, lighting, haze_rgb, &mut emit);
@@ -2444,7 +2501,8 @@ impl Aquarium {
 
         // ==================== PLANE 2: CENTER MID-GROUND (16px) ====================
         for mote in &self.planktons {
-            if mote.depth_layer != 1
+            if (is_zen && !mote.bright)
+                || mote.depth_layer != 1
                 || mote.x < vp.left - 12.0
                 || mote.x > vp.right + 12.0
                 || mote.y < vp.top - 12.0
@@ -2466,60 +2524,68 @@ impl Aquarium {
         emit_seaweed_layer(1, &mut emit);
 
         // Bottom-dwelling crabs walking along the taskbar edge
-        let crab_body = lighting.apply(palette.crab, false);
-        let crab_eye = lighting.apply((255, 252, 232), true);
-        let mut utf8_crab = [0u8; 4];
-        for crab in &self.crabs {
-            if crab.x < vp.left - 80.0 || crab.x > vp.right + 80.0 {
-                continue;
-            }
-            let lines = crab.sprite();
-            let bx = (crab.x - ox).round() as i32;
-            let by = (crab.base_y - oy - mid_ch * 2.0).round() as i32;
-            for (row, &line) in lines.iter().enumerate() {
-                let py = by + (row as f32 * mid_ch).round() as i32;
-                for (col, ch) in line.chars().enumerate() {
-                    if ch == ' ' {
-                        continue;
+        if !is_zen {
+            let crab_body = lighting.apply(palette.crab, false);
+            let crab_eye = lighting.apply((255, 252, 232), true);
+            let mut utf8_crab = [0u8; 4];
+            for crab in &self.crabs {
+                if crab.x < vp.left - 80.0 || crab.x > vp.right + 80.0 {
+                    continue;
+                }
+                let lines = crab.sprite();
+                let bx = (crab.x - ox).round() as i32;
+                let by = (crab.base_y - oy - mid_ch * 2.0).round() as i32;
+                for (row, &line) in lines.iter().enumerate() {
+                    let py = by + (row as f32 * mid_ch).round() as i32;
+                    for (col, ch) in line.chars().enumerate() {
+                        if ch == ' ' {
+                            continue;
+                        }
+                        let px = bx + (col as f32 * mid_cw).round() as i32;
+                        let c = if ch == '◉' { crab_eye } else { crab_body };
+                        let g = ch.encode_utf8(&mut utf8_crab);
+                        emit(px, py, g, c, 240, 2);
                     }
-                    let px = bx + (col as f32 * mid_cw).round() as i32;
-                    let c = if ch == '◉' { crab_eye } else { crab_body };
-                    let g = ch.encode_utf8(&mut utf8_crab);
-                    emit(px, py, g, c, 240, 2);
                 }
             }
         }
 
         // Mid-plane jellyfish
-        for (j_idx, jelly) in self.jellyfishes.iter().enumerate() {
-            if (j_idx & 1) == 0 || jelly.x < vp.left - margin_cull || jelly.x > vp.right + margin_cull {
-                continue;
-            }
-            let frame_idx = if jelly.pulse_phase < 1.6 {
-                1
-            } else if jelly.pulse_phase < 3.9 {
-                2
-            } else {
-                0
-            };
-            let lines = Jellyfish::FRAMES[frame_idx];
-            let base_x = (jelly.x - ox).round() as i32;
-            let base_y = (jelly.y - oy).round() as i32;
-            for (row, &line) in lines.iter().enumerate() {
-                let alpha = if row < 2 { 215 } else { 175 };
-                emit(
-                    base_x,
-                    base_y + (row as f32 * mid_ch).round() as i32,
-                    line,
-                    jelly_mid_color,
-                    alpha,
-                    2,
-                );
+        if !is_zen {
+            for (j_idx, jelly) in self.jellyfishes.iter().enumerate() {
+                if (j_idx & 1) == 0 || jelly.x < vp.left - margin_cull || jelly.x > vp.right + margin_cull {
+                    continue;
+                }
+                let frame_idx = if jelly.pulse_phase < 1.6 {
+                    1
+                } else if jelly.pulse_phase < 3.9 {
+                    2
+                } else {
+                    0
+                };
+                let lines = Jellyfish::FRAMES[frame_idx];
+                let base_x = (jelly.x - ox).round() as i32;
+                let base_y = (jelly.y - oy).round() as i32;
+                for (row, &line) in lines.iter().enumerate() {
+                    let alpha = if row < 2 { 215 } else { 175 };
+                    emit(
+                        base_x,
+                        base_y + (row as f32 * mid_ch).round() as i32,
+                        line,
+                        jelly_mid_color,
+                        alpha,
+                        2,
+                    );
+                }
             }
         }
 
         for fish in &self.fishes {
-            if z_to_scale_idx(fish.z) != 2 || fish.x < vp.left - margin_cull || fish.x > vp.right + margin_cull {
+            if (is_zen && fish.species.is_schooling())
+                || z_to_scale_idx(fish.z) != 2
+                || fish.x < vp.left - margin_cull
+                || fish.x > vp.right + margin_cull
+            {
                 continue;
             }
             emit_fish_entity(fish, self.time, ox, oy, cell_sizes, theme_idx, lighting, haze_rgb, &mut emit);
@@ -2562,7 +2628,11 @@ impl Aquarium {
 
         // ==================== PLANE 3: MID-NEAR (19px) ====================
         for fish in &self.fishes {
-            if z_to_scale_idx(fish.z) != 3 || fish.x < vp.left - margin_cull || fish.x > vp.right + margin_cull {
+            if (is_zen && fish.species.is_schooling())
+                || z_to_scale_idx(fish.z) != 3
+                || fish.x < vp.left - margin_cull
+                || fish.x > vp.right + margin_cull
+            {
                 continue;
             }
             emit_fish_entity(fish, self.time, ox, oy, cell_sizes, theme_idx, lighting, haze_rgb, &mut emit);
@@ -2573,7 +2643,8 @@ impl Aquarium {
         emit_seaweed_layer(2, &mut emit);
 
         for mote in &self.planktons {
-            if mote.depth_layer < 2
+            if (is_zen && !mote.bright)
+                || mote.depth_layer < 2
                 || mote.x < vp.left - 16.0
                 || mote.x > vp.right + 16.0
                 || mote.y < vp.top - 16.0
@@ -2593,32 +2664,37 @@ impl Aquarium {
         }
 
         for fish in &self.fishes {
-            if z_to_scale_idx(fish.z) < 4 || fish.x < vp.left - margin_cull || fish.x > vp.right + margin_cull {
+            if (is_zen && fish.species.is_schooling())
+                || z_to_scale_idx(fish.z) < 4
+                || fish.x < vp.left - margin_cull
+                || fish.x > vp.right + margin_cull
+            {
                 continue;
             }
             emit_fish_entity(fish, self.time, ox, oy, cell_sizes, theme_idx, lighting, haze_rgb, &mut emit);
         }
         emit_predators_on_plane(4, &mut emit);
 
-        // Rising bubbles (scale grows across depth planes as they rise!)
-        let bubble_color = lighting.apply(palette.bubble, true);
+        // Delicate translucent rising bubbles (`·`, `°`, `◦`, `○`) capped at mid scale so they
+        // never turn into heavy white `O` letters distracting from the fish.
+        let bubble_color = lighting.apply(palette.bubble, false);
         for b in &self.bubbles {
             if b.x < vp.left - 24.0 || b.x > vp.right + 24.0 || b.y < vp.top - 24.0 || b.y > vp.bottom + 24.0 {
                 continue;
             }
             let (symbol, b_scale) = if b.age < 1.2 {
-                (".", 0usize)
+                ("·", 0usize)
             } else if b.age < 3.0 {
                 ("°", 1usize)
             } else if b.age < 5.5 {
-                ("o", 2usize)
+                ("◦", 1usize)
             } else {
-                ("O", 4usize)
+                ("○", 2usize)
             };
             let local_y = b.y - oy;
-            let surface_fade = ((local_y / (vh * 0.16)).clamp(0.0, 1.0) * 200.0) as u8;
-            let life_fade = (((b.max_age - b.age) / 1.5).clamp(0.0, 1.0) * 200.0) as u8;
-            let alpha = surface_fade.min(life_fade).max(30);
+            let surface_fade = ((local_y / (vh * 0.18)).clamp(0.0, 1.0) * 132.0) as u8;
+            let life_fade = (((b.max_age - b.age) / 1.8).clamp(0.0, 1.0) * 132.0) as u8;
+            let alpha = surface_fade.min(life_fade).max(22);
             emit((b.x - ox).round() as i32, local_y.round() as i32, symbol, bubble_color, alpha, b_scale);
         }
 
@@ -3486,6 +3562,53 @@ mod tests {
         assert_ne!(
             FishSpecies::FancyKoi.colors(Theme::OceanCyan.index(), 0, false),
             FishSpecies::FancyKoi.colors(Theme::MatrixGreen.index(), 0, false)
+        );
+    }
+
+    #[test]
+    fn zen_minimal_reduces_density_and_bubbles_stay_translucent() {
+        let vp = ViewportRect {
+            left: 0.0,
+            top: 0.0,
+            right: 1920.0,
+            bottom: 1080.0,
+        };
+        let mut aq = Aquarium::new_with_viewports(vec![vp], 999);
+        assert_eq!(aq.crabs.len(), 1, "Each monitor should have exactly 1 bottom crab");
+        assert_eq!(aq.seaweeds.len(), 8, "Each monitor should have 3 organic kelp clusters (8 stalks)");
+
+        // Spawn an aged bubble to verify thin circle glyph & soft translucent alpha
+        aq.bubbles.push(Bubble {
+            x: 640.0,
+            y: 400.0,
+            vy: 30.0,
+            wobble_phase: 0.0,
+            age: 6.2,
+            max_age: 10.0,
+        });
+
+        let cell_sizes = [(6.0, 10.0), (8.0, 13.0), (10.0, 16.0), (12.0, 19.0), (14.0, 23.0)];
+        let mut full_glyphs = 0usize;
+        let mut saw_circle_bubble = false;
+        aq.emit_draw_commands_for_viewport(vp, cell_sizes, true, |_x, _y, text, _rgb, alpha, scale| {
+            full_glyphs += 1;
+            if text == "○" {
+                saw_circle_bubble = true;
+                assert!(scale <= 2, "Bubble circle should never exceed mid scale 2");
+                assert!(alpha <= 135, "Bubble alpha should stay softly translucent");
+            }
+            assert_ne!(text, "O", "Old heavy 'O' bubble should no longer be emitted");
+        });
+        assert!(saw_circle_bubble, "Aged bubble should emit thin circle glyph '○'");
+
+        aq.set_tank_style(TankStyle::ZenMinimal);
+        let mut zen_glyphs = 0usize;
+        aq.emit_draw_commands_for_viewport(vp, cell_sizes, true, |_x, _y, _text, _rgb, _alpha, _scale| {
+            zen_glyphs += 1;
+        });
+        assert!(
+            zen_glyphs > 20 && zen_glyphs * 2 < full_glyphs,
+            "ZenMinimal ({zen_glyphs}) should cut clutter by more than half vs FullEcosystem ({full_glyphs})"
         );
     }
 }

@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::aquarium::{DayNightMode, Theme};
+use crate::aquarium::{DayNightMode, TankStyle, Theme};
 
 /// FPS budget preset selectable from the tray menu (friendly for low-end PCs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +45,7 @@ impl PerformanceMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     pub theme: Theme,
+    pub tank_style: TankStyle,
     pub performance: PerformanceMode,
     pub ghost_mode: bool,
     pub click_desktop_to_feed: bool,
@@ -62,6 +63,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: Theme::OceanCyan,
+            tank_style: TankStyle::FullEcosystem,
             performance: PerformanceMode::Smooth60,
             ghost_mode: true,
             click_desktop_to_feed: true,
@@ -119,8 +121,9 @@ impl AppConfig {
             Some(i) => i.to_string(),
         };
         format!(
-            "theme={}\nperformance={}\nghost_mode={}\nclick_desktop_to_feed={}\ncursor_interact={}\npredator_enabled={}\nday_night_mode={}\npomodoro_enabled={}\ndisplay={}\ntotal_meals_fed={}\n",
+            "theme={}\ntank_style={}\nperformance={}\nghost_mode={}\nclick_desktop_to_feed={}\ncursor_interact={}\npredator_enabled={}\nday_night_mode={}\npomodoro_enabled={}\ndisplay={}\ntotal_meals_fed={}\n",
             theme_str,
+            self.tank_style.as_str(),
             self.performance.as_str(),
             self.ghost_mode,
             self.click_desktop_to_feed,
@@ -152,6 +155,11 @@ impl AppConfig {
                     "ocean" | "cyan" => cfg.theme = Theme::OceanCyan,
                     _ => {}
                 },
+                "tank_style" => {
+                    if let Some(style) = TankStyle::parse(val) {
+                        cfg.tank_style = style;
+                    }
+                }
                 "performance" => {
                     if let Some(p) = PerformanceMode::parse(val) {
                         cfg.performance = p;
@@ -292,6 +300,7 @@ mod tests {
     fn ini_roundtrip_preserves_all_fields() {
         let orig = AppConfig {
             theme: Theme::AmberTerminal,
+            tank_style: TankStyle::ZenMinimal,
             performance: PerformanceMode::Eco30,
             ghost_mode: false,
             click_desktop_to_feed: false,
