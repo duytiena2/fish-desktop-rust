@@ -8,8 +8,10 @@
 //! - `LayeredCanvas`: Single 32-bit premultiplied DIBSection + dirty-rect clearing & alpha-blitting
 //!   + `UpdateLayeredWindowIndirect` (`prcDirty`) so DWM uploads only changed screen regions.
 //! - `TrayIcon`: Native `Shell_NotifyIconW` with an embedded procedural 32x32 fish icon (zero external
-//!   asset files) and context menu (Ghost Mode, Feed Fish, Spawn Fish, Switch Theme, Always On Top,
+//!   asset files) and context menu (Ghost Mode, Feed Fish, Spawn Fish, Switch Theme,
 //!   Test Alert, Exit).
+//! - Desktop-level Z-order: Owned by `Progman` and pinned to `HWND_BOTTOM` (never `WS_EX_TOPMOST`),
+//!   so the aquarium always stays behind all open application windows and survives `Win + D`.
 
 #![cfg(windows)]
 
@@ -37,7 +39,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_ESCAPE,
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -45,18 +47,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindowIndirect,
-    GWLP_USERDATA, GWL_EXSTYLE, HICON, HWND_BOTTOM, HWND_TOPMOST, ICONINFO, IDC_ARROW, MF_CHECKED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
+    UpdateLayeredWindowIndirect, GWLP_USERDATA, GWL_EXSTYLE, HICON, HWND_BOTTOM, ICONINFO,
+    IDC_ARROW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA,
     UPDATELAYEREDWINDOWINFO, WINDOWPOS, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
-    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
-    WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NULL,
+    WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::aquarium::{Aquarium, Rgb, Theme};
@@ -72,7 +74,6 @@ const IDM_SPAWN_FISH: usize = 1003;
 const IDM_THEME_MATRIX: usize = 1010;
 const IDM_THEME_AMBER: usize = 1011;
 const IDM_THEME_OCEAN: usize = 1012;
-const IDM_TOGGLE_TOPMOST: usize = 1020;
 const IDM_TEST_ALERT: usize = 1021;
 const IDM_EXIT: usize = 1099;
 
@@ -792,51 +793,16 @@ struct AppState {
     ipc: IpcServer,
     tray: TrayIcon,
     ghost_mode: bool,
-    always_on_top: bool,
     last_tick: Instant,
     taskbar_created_msg: u32,
 }
 
 impl AppState {
-    fn set_ghost_mode(&mut self, enabled: bool) {
-        if self.ghost_mode == enabled {
-            return;
-        }
-        self.ghost_mode = enabled;
-        unsafe {
-            let mut ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
-            if enabled {
-                ex |= WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0;
-            } else {
-                ex &= !(WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0);
-            }
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
-            );
-            if !enabled {
-                // Allow ESC key to exit Feeding Mode smoothly
-                let _ = SetForegroundWindow(self.hwnd);
-            }
-        }
-        self.canvas.set_ghost_mode(enabled);
-        self.tray.update_tooltip(enabled);
-        self.render_now();
-    }
-
-    fn set_always_on_top(&mut self, topmost: bool) {
-        self.always_on_top = topmost;
-        let insert_after = if topmost { HWND_TOPMOST } else { HWND_BOTTOM };
+    fn pin_to_desktop_bottom(&self) {
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
-                Some(insert_after),
+                Some(HWND_BOTTOM),
                 0,
                 0,
                 0,
@@ -846,17 +812,42 @@ impl AppState {
         }
     }
 
+    fn set_ghost_mode(&mut self, enabled: bool) {
+        if self.ghost_mode == enabled {
+            return;
+        }
+        self.ghost_mode = enabled;
+        unsafe {
+            let mut ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
+            if enabled {
+                ex |= WS_EX_TRANSPARENT.0;
+            } else {
+                ex &= !WS_EX_TRANSPARENT.0;
+            }
+            // Keep WS_EX_NOACTIVATE always set so feeding clicks never steal focus or raise over apps
+            ex |= WS_EX_NOACTIVATE.0;
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            );
+        }
+        self.canvas.set_ghost_mode(enabled);
+        self.tray.update_tooltip(enabled);
+        self.render_now();
+    }
+
     fn show_tray_menu(&self) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
             let ghost_flags = if self.ghost_mode {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING | MF_UNCHECKED
-            };
-            let topmost_flags = if self.always_on_top {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING | MF_UNCHECKED
@@ -914,7 +905,6 @@ impl AppState {
             }
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, topmost_flags, IDM_TOGGLE_TOPMOST, w!("Always On Top"));
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
@@ -939,6 +929,7 @@ impl AppState {
             // Required Win32 idiom so clicking outside cleanly dismisses the tray popup menu
             let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
+            self.pin_to_desktop_bottom();
         }
     }
 
@@ -959,7 +950,6 @@ impl AppState {
                 self.aquarium.set_theme(Theme::OceanCyan);
                 self.canvas.force_full_update = true;
             }
-            IDM_TOGGLE_TOPMOST => self.set_always_on_top(!self.always_on_top),
             IDM_TEST_ALERT => self.aquarium.push_alert("cargo build done"),
             IDM_EXIT => unsafe {
                 let _ = DestroyWindow(self.hwnd);
@@ -982,15 +972,10 @@ impl AppState {
                 y: work.top,
             };
             self.aquarium.resize(w as f32, h as f32);
-            let insert_after = if self.always_on_top {
-                HWND_TOPMOST
-            } else {
-                HWND_BOTTOM
-            };
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
-                    Some(insert_after),
+                    Some(HWND_BOTTOM),
                     work.left,
                     work.top,
                     w,
@@ -1084,11 +1069,10 @@ pub fn run_overlay(initial_theme: Theme, initial_alert: Option<String>) -> Resul
         let width = (work.right - work.left).max(320);
         let height = (work.bottom - work.top).max(240);
 
-        let ex_style = WS_EX_LAYERED
-            | WS_EX_TRANSPARENT
-            | WS_EX_TOOLWINDOW
-            | WS_EX_NOACTIVATE
-            | WS_EX_TOPMOST;
+        // Desktop-level only (never topmost): owned by Progman so it stays above the desktop
+        // wallpaper, survives Win+D (Show Desktop), and remains behind all open windows.
+        let desktop_owner = FindWindowW(w!("Progman"), PCWSTR::null()).ok();
+        let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
         let hwnd = CreateWindowExW(
             ex_style,
@@ -1099,12 +1083,22 @@ pub fn run_overlay(initial_theme: Theme, initial_alert: Option<String>) -> Resul
             work.top,
             width,
             height,
-            None,
+            desktop_owner,
             None,
             Some(hinstance),
             None,
         )
         .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
 
         let dpi = GetDpiForWindow(hwnd);
         let canvas = LayeredCanvas::new(width, height, dpi)?;
@@ -1134,7 +1128,6 @@ pub fn run_overlay(initial_theme: Theme, initial_alert: Option<String>) -> Resul
             ipc,
             tray,
             ghost_mode: true,
-            always_on_top: true,
             last_tick: Instant::now(),
             taskbar_created_msg,
         });
@@ -1225,15 +1218,10 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_RBUTTONUP => {
             if !state.ghost_mode {
                 // Quick-exit Feeding Mode back to Ghost Mode on right-click
-                state.set_ghost_mode(true);
-            }
-            LRESULT(0)
-        }
-        WM_KEYDOWN => {
-            if !state.ghost_mode && wparam.0 as u16 == VK_ESCAPE.0 {
                 state.set_ghost_mode(true);
             }
             LRESULT(0)
@@ -1243,7 +1231,8 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_WINDOWPOSCHANGING => {
-            if !state.always_on_top && lparam.0 != 0 {
+            // Always keep the aquarium behind every normal application window
+            if lparam.0 != 0 {
                 let wp = &mut *(lparam.0 as *mut WINDOWPOS);
                 wp.hwndInsertAfter = HWND_BOTTOM;
             }

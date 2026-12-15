@@ -6,13 +6,13 @@
 
 1. **Cửa sổ Layered Win32 & Rendering mượt mà (30–60 FPS):**
    - Cửa sổ không viền, trong suốt per-pixel alpha (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`), Per-Monitor DPI-Aware V2.
+   - **Luôn nằm ở tầng nền Desktop** (`Progman`-owned + `HWND_BOTTOM`, không bao giờ dùng `WS_EX_TOPMOST`): bơi phía sau toàn bộ cửa sổ đang mở, không bao giờ đè lên ứng dụng khác và không bị ẩn khi bấm `Win + D`.
    - Sử dụng **GDI Monospace Glyph Atlas** (`Cascadia Mono` / `Consolas`, `ANTIALIASED_QUALITY`) kết hợp **32-bit premultiplied DIBSection** và **dirty-rect `UpdateLayeredWindowIndirect`** (chỉ cập nhật vùng thay đổi, giảm tối đa CPU & RAM, có bóng đổ nhẹ giúp chữ ASCII sắc nét trên cả nền sáng lẫn nền tối).
    - **System Tray Icon (`Shell_NotifyIconW`)** với biểu tượng cá vẽ trực tiếp trong bộ nhớ (không cần file `.ico` ngoài) và menu chuột phải:
      - `Toggle Click-Through (Ghost Mode)` *(hoặc double-click icon tray)*
      - `Feed Fish (Ctrl+Alt+F)`
      - `Spawn Fish`
      - `Switch Theme`: **Matrix Green**, **Amber Terminal**, **Ocean Cyan**
-     - `Always On Top` *(chuyển linh hoạt giữa nổi trên cửa sổ hoặc nằm dưới desktop-level)*
      - `Test Whale Banner Alert`
      - `Exit`
 
@@ -20,7 +20,7 @@
    - 6 loài cá ASCII đơn dòng và đa dòng có khung chuyển động đuôi/vây/miệng trái-phải (`><(((º>`, `><(((*>`, `<°)))><`, Angelfish, Reef Tang, Fancy Koi), cùng **sứa bơi nhịp xung**, **rong biển đung đưa dưới đáy**, và **bong bóng nổi `· ° o O`**.
    - Vật lý lái mượt: vận tốc lang thang tự nhiên, quay đầu mềm ở biên màn hình, nhấp nhô hình sin theo trục dọc, và hành vi bầy đàn (separation / alignment / cohesion).
    - **Cho cá ăn tương tác:**
-     - Khi tắt **Ghost Mode (Click-Through)**: click chuột trái bất kỳ đâu trên màn hình để thả hạt thức ăn chìm (`*`, `.`); chuột phải hoặc phím `ESC` để quay lại Ghost Mode.
+     - Khi tắt **Ghost Mode (Click-Through)**: click chuột trái trên màn hình Desktop để thả hạt thức ăn chìm (`*`, `.`); chuột phải để quay lại Ghost Mode.
      - Hoặc nhấn phím tắt toàn cục **`Ctrl + Alt + F`** để thả thức ăn ngay tại vị trí con trỏ chuột kể cả khi đang bật Ghost Mode.
 
 3. **Tích hợp CLI / Local Webhook Alert (`src/ipc.rs`):**

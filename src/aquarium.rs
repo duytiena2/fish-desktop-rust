@@ -1157,7 +1157,7 @@ impl Aquarium {
 
         // 7. Subtle Feeding Mode indicator when Ghost Mode (Click-Through) is OFF
         if !ghost_mode {
-            let hint = "[ FEEDING MODE: Left-Click to drop food | Right-Click or ESC -> Ghost Mode ]";
+            let hint = "[ FEEDING MODE: Left-Click desktop to drop food | Right-Click -> Ghost Mode ]";
             let hint_w = (hint.len() as f32) * cell_w;
             let hx = ((self.width - hint_w) * 0.5).max(16.0).round() as i32;
             emit(hx, 14, hint, palette.hud, 235);
