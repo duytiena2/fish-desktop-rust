@@ -1676,21 +1676,42 @@ impl Aquarium {
         let mut spawn_shiny_bonus = false;
 
         for i in 0..count {
-            let (fx, fy, fvx, fvy, fspecies, facing_right, swim_phase, bob_phase, pref_dir) = {
+            let (
+                fx,
+                fy,
+                fz,
+                fvx,
+                fvy,
+                fspecies,
+                swim_phase,
+                bob_phase,
+                fbob_freq,
+                fbob_amp,
+                fpitch,
+                fhead_x,
+                fhead_y,
+                pref_dir,
+            ) = {
                 let f = &self.fishes[i];
                 (
                     f.x,
                     f.y,
+                    f.z,
                     f.vx,
                     f.vy,
                     f.species,
-                    f.facing_right,
                     f.swim_phase,
                     f.bob_phase,
+                    f.bob_freq,
+                    f.bob_amp,
+                    f.pitch,
+                    f.spine_x[0],
+                    f.spine_y[0],
                     f.preferred_dir_x,
                 )
             };
             let profile = fspecies.profile();
+            let is_visible = self.tank_style.includes_species(fspecies);
 
             let look_x = (fx + if fvx >= 0.0 { 145.0 } else { -145.0 }).clamp(wl + 12.0, wr - 12.0);
             let (cur_top, cur_bot) = self.vertical_bounds_at(fx);
@@ -1832,18 +1853,23 @@ impl Aquarium {
                 }
             }
 
-            // 2. Interactive food detection & pursuit
+            // 2. Interactive food detection & pursuit (only visible fish can eat; check real mouth hitbox!)
+            let wave_depth_scale = 0.62 + fz.clamp(0.0, 1.0) * 0.64;
+            let cur_bob_y = (self.time * fbob_freq + bob_phase).sin() * fbob_amp * wave_depth_scale;
+            let mouth_x = fhead_x;
+            let mouth_y = fhead_y + cur_bob_y + fpitch * profile.max_pitch_px * wave_depth_scale;
+
             let mut chasing_food = false;
             let mut nearest_food_idx: Option<usize> = None;
             let mut nearest_dist_sq = profile.food_detect_radius * profile.food_detect_radius;
 
-            if !fleeing {
+            if !fleeing && is_visible {
                 for (fi, food) in self.foods.iter().enumerate() {
                     if food.eaten {
                         continue;
                     }
-                    let dx = food.x - fx;
-                    let dy = food.y - fy;
+                    let dx = food.x - mouth_x;
+                    let dy = food.y - mouth_y;
                     let d2 = dx * dx + dy * dy;
                     if d2 < nearest_dist_sq {
                         nearest_dist_sq = d2;
@@ -1855,11 +1881,13 @@ impl Aquarium {
             if let Some(fi) = nearest_food_idx {
                 chasing_food = true;
                 let food = &mut self.foods[fi];
-                let dx = food.x - fx;
-                let dy = food.y - fy;
-                let dist = nearest_dist_sq.sqrt().max(1.0);
+                let dx = food.x - mouth_x;
+                let dy = food.y - mouth_y;
+                let dist = nearest_dist_sq.sqrt().max(0.5);
+                let depth_close = fz >= 0.30 || food.age > 3.0;
 
-                if dist < 28.0 {
+                // Only consume once the fish's actual rendered mouth touches the pellet
+                if dist < 12.5 && depth_close {
                     food.eaten = true;
                     self.fishes[i].eating_timer = 0.48;
                     self.fishes[i].meals_eaten = self.fishes[i].meals_eaten.saturating_add(1);
@@ -1885,14 +1913,14 @@ impl Aquarium {
                         new_popup_count += 1;
                     }
                 } else {
-                    // Ease speed gently right as the fish closes in on the pellet & swim forward toward food plane
-                    let approach_factor = (dist / 52.0).clamp(0.55, 1.0);
+                    // Steer mouth directly onto the pellet & glide forward into the food depth plane
+                    let approach_factor = (dist / 42.0).clamp(0.58, 1.0);
                     let desired_speed = fspecies.max_speed() * approach_factor;
                     let desired_vx = (dx / dist) * desired_speed;
                     let desired_vy = (dy / dist) * desired_speed;
                     steer_x += (desired_vx - fvx) * profile.food_agility;
                     steer_y += (desired_vy - fvy) * profile.food_agility;
-                    self.fishes[i].preferred_z += (0.72 - self.fishes[i].preferred_z) * (2.2 * dt).min(1.0);
+                    self.fishes[i].preferred_z += (0.62 - self.fishes[i].preferred_z) * (3.6 * dt).min(1.0);
                 }
             }
 
@@ -2110,9 +2138,8 @@ impl Aquarium {
             fish.bubble_cooldown -= dt;
             if fish.bubble_cooldown <= 0.0 {
                 fish.bubble_cooldown = self.rng.range_f32(5.5, 15.0);
-                if new_bubble_count < new_bubbles.len() {
-                    let mouth_offset = if facing_right { 26.0 } else { -12.0 };
-                    new_bubbles[new_bubble_count] = (fish.x + mouth_offset, fish.y - 4.0);
+                if is_visible && new_bubble_count < new_bubbles.len() {
+                    new_bubbles[new_bubble_count] = (fish.spine_x[0], fish.spine_y[0] - 4.0);
                     new_bubble_count += 1;
                 }
             }
@@ -2630,7 +2657,14 @@ impl Aquarium {
             } else {
                 245
             };
-            emit((f.x - ox).round() as i32, (f.y - oy).round() as i32, symbol, food_color, fade, 2);
+            emit(
+                (f.x - ox - mid_cw * 0.5).round() as i32,
+                (f.y - oy - mid_ch * 0.5).round() as i32,
+                symbol,
+                food_color,
+                fade,
+                2,
+            );
         }
 
         // Floating eat / growth / shiny popups (`*chomp*`, `*crunch*`, `gulp`, `*grown!*`, `*shiny!*`)
@@ -3526,6 +3560,63 @@ mod tests {
         assert!(
             zen_glyphs > 30 && zen_glyphs * 10 < full_glyphs * 7,
             "ZenMinimal ({zen_glyphs}) should reduce visual clutter vs FullEcosystem ({full_glyphs}) while keeping flowing schools"
+        );
+    }
+
+    #[test]
+    fn food_requires_visible_fish_mouth_contact() {
+        let mut aq = Aquarium::new(1280.0, 720.0, 314);
+        aq.set_tank_style(TankStyle::ZenMinimal);
+        // Move all visible fish far away, place a hidden Classic fish right on top of the food
+        for f in &mut aq.fishes {
+            if TankStyle::ZenMinimal.includes_species(f.species) {
+                f.x = 1200.0;
+                f.y = 600.0;
+                f.spine_x = [1200.0; 8];
+                f.spine_y = [600.0; 8];
+            } else {
+                f.x = 300.0;
+                f.y = 300.0;
+                f.z = 0.7;
+                f.spine_x = [300.0; 8];
+                f.spine_y = [300.0; 8];
+            }
+        }
+        aq.foods.clear();
+        aq.foods.push(FoodPellet {
+            x: 300.0,
+            y: 300.0,
+            vy: 0.0,
+            sway_phase: 0.0,
+            age: 0.0,
+            settled_time: 0.0,
+            eaten: false,
+        });
+        aq.update(1.0 / 60.0);
+        assert_eq!(
+            aq.food_count(),
+            1,
+            "Hidden fish in ZenMinimal must never eat food invisibly"
+        );
+
+        // Place a visible Koi 22px away from food -> should NOT eat yet before mouth arrives
+        let koi = aq
+            .fishes
+            .iter_mut()
+            .find(|f| f.species == FishSpecies::FancyKoi)
+            .expect("FancyKoi exists");
+        koi.x = 260.0;
+        koi.y = 300.0;
+        koi.z = 0.7;
+        koi.bob_amp = 0.0;
+        koi.pitch = 0.0;
+        koi.spine_x = [278.0; 8]; // mouth is 22px away from x=300
+        koi.spine_y = [300.0; 8];
+        aq.update(1.0 / 60.0);
+        assert_eq!(
+            aq.food_count(),
+            1,
+            "Fish whose mouth is still 22px away should not eat the pellet early"
         );
     }
 }
