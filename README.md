@@ -5,7 +5,7 @@
 ## Tính năng chính
 
 1. **Cửa sổ Layered Win32 & Rendering mượt mà (30–60 FPS):**
-   - **Hỗ trợ đa màn hình (Multi-Monitor):** mặc định chạy trên **tất cả màn hình** (màn hình chính + màn hình phụ), tự động cập nhật khi cắm/rút màn hình (`WM_DISPLAYCHANGE`), hoặc chọn riêng từng màn hình trong menu `Display`.
+   - **Hồ cá hợp nhất xuyên đa màn hình (Unified Multi-Monitor Tank):** mặc định gộp **tất cả màn hình** thành 1 đại dương rộng dùng chung — càng nhiều màn hình hồ càng lớn (cá, đàn cá, cá mập săn mồi và cá voi banner bơi xuyên mượt từ màn hình này sang màn hình kia, rong biển bám sát taskbar từng màn hình), hoặc chọn riêng từng màn hình trong menu `Display`.
    - Cửa sổ không viền, trong suốt per-pixel alpha (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`), Per-Monitor DPI-Aware V2.
    - **Luôn nằm ở tầng nền Desktop** (`Progman`-owned + `HWND_BOTTOM`, không bao giờ dùng `WS_EX_TOPMOST`): bơi phía sau toàn bộ cửa sổ đang mở, không bao giờ đè lên ứng dụng khác và không bị ẩn khi bấm `Win + D`.
    - Sử dụng **GDI Monospace Glyph Atlas** dùng chung (`Cascadia Mono` / `Consolas`, `ANTIALIASED_QUALITY`) kết hợp **32-bit premultiplied DIBSection** và **dirty-rect `UpdateLayeredWindowIndirect`** (chỉ cập nhật vùng thay đổi, giảm tối đa CPU & RAM, có bóng đổ nhẹ giúp chữ ASCII sắc nét trên cả nền sáng lẫn nền tối).

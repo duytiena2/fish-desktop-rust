@@ -361,10 +361,30 @@ impl Jellyfish {
     ];
 }
 
+/// Screen-space work-area rectangle of one display contributing to the shared aquarium tank.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl ViewportRect {
+    pub fn width(self) -> f32 {
+        (self.right - self.left).max(320.0)
+    }
+
+    pub fn height(self) -> f32 {
+        (self.bottom - self.top).max(240.0)
+    }
+}
+
 /// Bottom-anchored swaying seaweed stalk.
 #[derive(Debug, Clone)]
 pub struct Seaweed {
     pub x: f32,
+    pub base_y: f32,
     pub segments: usize,
     pub phase: f32,
     pub freq: f32,
@@ -461,10 +481,13 @@ pub fn sanitize_alert_message(raw: &str) -> String {
     }
 }
 
-/// Primary simulation container holding all aquarium entities and state.
+/// Primary simulation container holding one unified aquarium spanning all active monitors.
 pub struct Aquarium {
-    width: f32,
-    height: f32,
+    viewports: Vec<ViewportRect>,
+    world_left: f32,
+    world_top: f32,
+    world_right: f32,
+    world_bottom: f32,
     time: f32,
     theme: Theme,
     rng: Rng,
@@ -480,26 +503,44 @@ pub struct Aquarium {
     ambient_bubble_timer: f32,
 }
 
-const MAX_FISHES: usize = 48;
-const MAX_BUBBLES: usize = 64;
-const MAX_FOOD_PELLETS: usize = 48;
+const MAX_FISHES: usize = 80;
+const MAX_BUBBLES: usize = 96;
+const MAX_FOOD_PELLETS: usize = 64;
 const MAX_ACTIVE_WHALES: usize = 2;
 
 impl Aquarium {
+    #[cfg(test)]
     pub fn new(width: f32, height: f32, seed: u64) -> Self {
+        Self::new_with_viewports(
+            vec![ViewportRect {
+                left: 0.0,
+                top: 0.0,
+                right: width.max(320.0),
+                bottom: height.max(240.0),
+            }],
+            seed,
+        )
+    }
+
+    pub fn new_with_viewports(viewports: Vec<ViewportRect>, seed: u64) -> Self {
+        let normalized = normalize_viewports(viewports);
+        let (wl, wt, wr, wb) = compute_world_bounds(&normalized);
         let mut aq = Self {
-            width: width.max(320.0),
-            height: height.max(240.0),
+            viewports: normalized,
+            world_left: wl,
+            world_top: wt,
+            world_right: wr,
+            world_bottom: wb,
             time: 0.0,
             theme: Theme::OceanCyan,
             rng: Rng::new(seed),
-            fishes: Vec::with_capacity(32),
+            fishes: Vec::with_capacity(48),
             predators: Vec::with_capacity(2),
             predator_enabled: true,
-            jellyfishes: Vec::with_capacity(4),
-            seaweeds: Vec::with_capacity(16),
-            bubbles: Vec::with_capacity(32),
-            foods: Vec::with_capacity(24),
+            jellyfishes: Vec::with_capacity(6),
+            seaweeds: Vec::with_capacity(32),
+            bubbles: Vec::with_capacity(48),
+            foods: Vec::with_capacity(32),
             active_whales: Vec::with_capacity(MAX_ACTIVE_WHALES),
             pending_alerts: VecDeque::new(),
             ambient_bubble_timer: 0.0,
@@ -508,61 +549,154 @@ impl Aquarium {
         aq
     }
 
+    /// Resize/expand/shrink the shared aquarium when monitors are toggled or reconfigured.
+    pub fn reconfigure_viewports(&mut self, viewports: Vec<ViewportRect>) {
+        self.viewports = normalize_viewports(viewports);
+        let (wl, wt, wr, wb) = compute_world_bounds(&self.viewports);
+        self.world_left = wl;
+        self.world_top = wt;
+        self.world_right = wr;
+        self.world_bottom = wb;
+
+        // Clamp existing entities into the updated world bounds
+        for fish in &mut self.fishes {
+            fish.x = fish.x.clamp(wl + 32.0, wr - 32.0);
+            let (vt, vb) = vertical_bounds_in(&self.viewports, fish.x);
+            fish.y = fish.y.clamp(vt + 32.0, (vb - 64.0).max(vt + 48.0));
+            fish.preferred_y = fish.preferred_y.clamp(vt + 48.0, (vb - 90.0).max(vt + 64.0));
+        }
+        for pred in &mut self.predators {
+            pred.x = pred.x.clamp(wl + 48.0, wr - 48.0);
+            let (vt, vb) = vertical_bounds_in(&self.viewports, pred.x);
+            pred.y = pred.y.clamp(vt + 48.0, (vb - 80.0).max(vt + 64.0));
+            pred.preferred_y = pred.preferred_y.clamp(vt + 64.0, (vb - 110.0).max(vt + 80.0));
+        }
+        for jelly in &mut self.jellyfishes {
+            jelly.x = jelly.x.clamp(wl + 48.0, wr - 64.0);
+            let (vt, vb) = vertical_bounds_in(&self.viewports, jelly.x);
+            jelly.y = jelly.y.clamp(vt + 56.0, (vb - 140.0).max(vt + 80.0));
+        }
+        self.rebuild_seaweeds();
+        self.sync_population_to_tank_size();
+    }
+
+    fn total_width(&self) -> f32 {
+        (self.world_right - self.world_left).max(320.0)
+    }
+
+    /// Return `(top, bottom)` valid screen Y range at world horizontal coordinate `x`.
+    fn vertical_bounds_at(&self, x: f32) -> (f32, f32) {
+        vertical_bounds_in(&self.viewports, x)
+    }
+
+    /// Vertical lane range visible across all monitors (for seamless whale banner crossing).
+    fn whale_vertical_range(&self) -> (f32, f32) {
+        let mut common_top = f32::NEG_INFINITY;
+        let mut common_bottom = f32::INFINITY;
+        for vp in &self.viewports {
+            common_top = common_top.max(vp.top);
+            common_bottom = common_bottom.min(vp.bottom);
+        }
+        if common_bottom - common_top >= 260.0 {
+            (common_top, common_bottom)
+        } else {
+            (self.viewports[0].top, self.viewports[0].bottom)
+        }
+    }
+
     fn populate_initial_scene(&mut self) {
-        // Spawn two distinct tight schooling groups (Minnows & Star Tetras)
-        self.spawn_school(FishSpecies::Minnow, 8, 0.28, 0.42);
-        self.spawn_school(FishSpecies::StarTetra, 6, 0.68, 0.56);
+        let mon_count = self.viewports.len().max(1);
 
-        // Spawn larger solitary / reef fish
-        let reef_species = [
-            FishSpecies::Classic,
-            FishSpecies::Classic,
-            FishSpecies::Angelfish,
-            FishSpecies::Angelfish,
-            FishSpecies::ReefTang,
-            FishSpecies::ReefTang,
-            FishSpecies::FancyKoi,
-        ];
-        for species in reef_species {
-            self.spawn_fish_of_species(species);
+        // Spawn schools & reef fish distributed across every monitor in the unified tank
+        for vp_idx in 0..mon_count {
+            let vp = self.viewports[vp_idx];
+            self.spawn_school_in_viewport(vp, FishSpecies::Minnow, 7, 0.30, 0.42);
+            self.spawn_school_in_viewport(vp, FishSpecies::StarTetra, 5, 0.70, 0.56);
+
+            let reef_species = [
+                FishSpecies::Classic,
+                FishSpecies::Angelfish,
+                FishSpecies::ReefTang,
+                FishSpecies::FancyKoi,
+            ];
+            for species in reef_species {
+                self.spawn_fish_in_viewport(vp, species);
+            }
+
+            // 2 jellyfish per monitor (capped at 4 total)
+            if self.jellyfishes.len() < 4 {
+                for j in 0..2 {
+                    if self.jellyfishes.len() >= 4 {
+                        break;
+                    }
+                    let x = vp.left
+                        + vp.width() * (0.24 + 0.50 * j as f32)
+                        + self.rng.range_f32(-50.0, 50.0);
+                    let y = vp.top + self.rng.range_f32(vp.height() * 0.18, vp.height() * 0.55);
+                    self.jellyfishes.push(Jellyfish {
+                        x,
+                        y,
+                        vx: self.rng.range_f32(-12.0, 12.0),
+                        vy: 0.0,
+                        pulse_phase: self.rng.range_f32(0.0, TAU),
+                        pulse_freq: self.rng.range_f32(1.4, 2.0),
+                        drift_phase: self.rng.range_f32(0.0, TAU),
+                    });
+                }
+            }
         }
 
-        // Spawn patrolling predator shark (enabled by default)
         if self.predator_enabled {
-            self.spawn_predator();
-        }
-
-        // Spawn 2 drifting jellyfish
-        for i in 0..2 {
-            let x = self.width * (0.22 + 0.55 * i as f32) + self.rng.range_f32(-60.0, 60.0);
-            let y = self.rng.range_f32(self.height * 0.18, self.height * 0.58);
-            self.jellyfishes.push(Jellyfish {
-                x,
-                y,
-                vx: self.rng.range_f32(-12.0, 12.0),
-                vy: 0.0,
-                pulse_phase: self.rng.range_f32(0.0, TAU),
-                pulse_freq: self.rng.range_f32(1.4, 2.0),
-                drift_phase: self.rng.range_f32(0.0, TAU),
-            });
+            let desired_sharks = if self.total_width() >= 3400.0 { 2 } else { 1 };
+            for i in 0..desired_sharks {
+                self.spawn_predator_at_ratio(if desired_sharks == 1 {
+                    0.5
+                } else {
+                    0.25 + 0.5 * i as f32
+                });
+            }
         }
 
         self.rebuild_seaweeds();
     }
 
-    fn spawn_school(&mut self, species: FishSpecies, count: usize, rel_x: f32, rel_y: f32) {
+    fn sync_population_to_tank_size(&mut self) {
+        let target_fish = (self.viewports.len() * 16).clamp(16, 48);
+        while self.fishes.len() < target_fish {
+            self.spawn_random_fish();
+        }
+        if self.predator_enabled {
+            let desired_sharks = if self.total_width() >= 3400.0 { 2 } else { 1 };
+            while self.predators.len() < desired_sharks {
+                self.spawn_predator_at_ratio(0.5);
+            }
+            self.predators.truncate(desired_sharks);
+        }
+    }
+
+    fn spawn_school_in_viewport(
+        &mut self,
+        vp: ViewportRect,
+        species: FishSpecies,
+        count: usize,
+        rel_x: f32,
+        rel_y: f32,
+    ) {
         let facing_right = (self.rng.next_u64() & 1) == 0;
         let dir = if facing_right { 1.0 } else { -1.0 };
-        let center_x = (self.width * rel_x).clamp(110.0, (self.width - 140.0).max(120.0));
-        let center_y = (self.height * rel_y).clamp(90.0, (self.height - 150.0).max(110.0));
+        let center_x = (vp.left + vp.width() * rel_x).clamp(vp.left + 90.0, vp.right - 90.0);
+        let center_y = (vp.top + vp.height() * rel_y).clamp(vp.top + 80.0, vp.bottom - 130.0);
         let school_color = self.rng.range_usize(0, 4);
 
         for _ in 0..count {
+            if self.fishes.len() >= MAX_FISHES {
+                break;
+            }
             let speed = species.base_speed() * self.rng.range_f32(0.92, 1.12);
             let x = (center_x + self.rng.range_f32(-75.0, 75.0))
-                .clamp(64.0, (self.width - 96.0).max(80.0));
+                .clamp(vp.left + 48.0, vp.right - 64.0);
             let y = (center_y + self.rng.range_f32(-48.0, 48.0))
-                .clamp(56.0, (self.height - 110.0).max(80.0));
+                .clamp(vp.top + 48.0, vp.bottom - 100.0);
 
             self.fishes.push(Fish {
                 x,
@@ -587,21 +721,17 @@ impl Aquarium {
         }
     }
 
-    fn spawn_predator(&mut self) {
+    fn spawn_predator_at_ratio(&mut self, ratio_x: f32) {
         let facing_right = (self.rng.next_u64() & 1) == 0;
         let dir = if facing_right { 1.0 } else { -1.0 };
-        let y = self
-            .rng
-            .range_f32(self.height * 0.24, (self.height * 0.65).max(160.0));
-        let x = if facing_right {
-            130.0
-        } else {
-            (self.width - 150.0).max(140.0)
-        };
+        let x = (self.world_left + self.total_width() * ratio_x)
+            .clamp(self.world_left + 120.0, self.world_right - 120.0);
+        let (vt, vb) = self.vertical_bounds_at(x);
+        let y = self.rng.range_f32(vt + 90.0, (vb - 160.0).max(vt + 120.0));
         self.predators.push(Predator {
             x,
             y,
-            vx: dir * 60.0,
+            vx: dir * 64.0,
             vy: 0.0,
             facing_right,
             preferred_dir_x: dir,
@@ -611,7 +741,7 @@ impl Aquarium {
             anim_frame: 0,
             bubble_cooldown: self.rng.range_f32(2.0, 5.0),
             state: PredatorState::Patrol {
-                scan_cooldown: self.rng.range_f32(3.0, 6.0),
+                scan_cooldown: self.rng.range_f32(2.5, 5.5),
             },
         });
     }
@@ -619,8 +749,14 @@ impl Aquarium {
     pub fn set_predator_enabled(&mut self, enabled: bool) {
         self.predator_enabled = enabled;
         if enabled {
-            if self.predators.is_empty() {
-                self.spawn_predator();
+            let desired_sharks = if self.total_width() >= 3400.0 { 2 } else { 1 };
+            while self.predators.len() < desired_sharks {
+                let ratio = if desired_sharks == 1 {
+                    0.5
+                } else {
+                    0.25 + 0.5 * self.predators.len() as f32
+                };
+                self.spawn_predator_at_ratio(ratio);
             }
         } else {
             self.predators.clear();
@@ -629,19 +765,24 @@ impl Aquarium {
 
     fn rebuild_seaweeds(&mut self) {
         self.seaweeds.clear();
-        let count = ((self.width / 150.0) as usize).clamp(6, 16);
-        let spacing = self.width / (count as f32 + 1.0);
-        for i in 0..count {
-            let jitter = self.rng.range_f32(-spacing * 0.28, spacing * 0.28);
-            let x = (spacing * (i as f32 + 1.0) + jitter).clamp(24.0, self.width - 48.0);
-            let segments = self.rng.range_usize(4, 9);
-            self.seaweeds.push(Seaweed {
-                x,
-                segments,
-                phase: self.rng.range_f32(0.0, TAU),
-                freq: self.rng.range_f32(1.2, 2.2),
-                double_strand: self.rng.next_u64() & 1 == 0,
-            });
+        for &vp in &self.viewports {
+            let count = ((vp.width() / 160.0) as usize).clamp(5, 16);
+            let spacing = vp.width() / (count as f32 + 1.0);
+            let base_y = vp.bottom - 6.0;
+            for i in 0..count {
+                let jitter = self.rng.range_f32(-spacing * 0.28, spacing * 0.28);
+                let x = (vp.left + spacing * (i as f32 + 1.0) + jitter)
+                    .clamp(vp.left + 24.0, vp.right - 48.0);
+                let segments = self.rng.range_usize(4, 9);
+                self.seaweeds.push(Seaweed {
+                    x,
+                    base_y,
+                    segments,
+                    phase: self.rng.range_f32(0.0, TAU),
+                    freq: self.rng.range_f32(1.2, 2.2),
+                    double_strand: self.rng.next_u64() & 1 == 0,
+                });
+            }
         }
     }
 
@@ -664,23 +805,28 @@ impl Aquarium {
         self.active_whales.len()
     }
 
-    /// Spawn a new random ASCII fish into the aquarium (capped at `MAX_FISHES`).
+    /// Spawn a new random ASCII fish into a random active monitor of the shared tank.
     pub fn spawn_random_fish(&mut self) {
         if self.fishes.len() >= MAX_FISHES {
-            // Recycle the oldest fish to stay strictly memory-bounded
             self.fishes.remove(0);
         }
+        let vp_idx = self.rng.range_usize(0, self.viewports.len());
+        let vp = self.viewports[vp_idx];
         let idx = self.rng.range_usize(0, FishSpecies::ALL.len());
-        self.spawn_fish_of_species(FishSpecies::from_index(idx));
+        self.spawn_fish_in_viewport(vp, FishSpecies::from_index(idx));
     }
 
-    fn spawn_fish_of_species(&mut self, species: FishSpecies) {
+    fn spawn_fish_in_viewport(&mut self, vp: ViewportRect, species: FishSpecies) {
         let facing_right = (self.rng.next_u64() & 1) == 0;
         let dir = if facing_right { 1.0 } else { -1.0 };
         let speed = species.base_speed() * self.rng.range_f32(0.85, 1.2);
-        let margin_y_bottom = (self.height * 0.14).max(95.0);
-        let y = self.rng.range_f32(60.0, (self.height - margin_y_bottom).max(100.0));
-        let x = self.rng.range_f32(80.0, (self.width - 140.0).max(120.0));
+        let margin_y_bottom = (vp.height() * 0.14).max(95.0);
+        let y = self
+            .rng
+            .range_f32(vp.top + 60.0, (vp.bottom - margin_y_bottom).max(vp.top + 100.0));
+        let x = self
+            .rng
+            .range_f32(vp.left + 80.0, (vp.right - 120.0).max(vp.left + 100.0));
 
         self.fishes.push(Fish {
             x,
@@ -704,17 +850,20 @@ impl Aquarium {
         });
     }
 
-    /// Drop a cluster of sinking ASCII food pellets near `(x, y)`.
+    /// Drop a cluster of sinking ASCII food pellets near world coordinates `(x, y)`.
     pub fn drop_food_at(&mut self, x: f32, y: f32, count: usize) {
-        let clamped_x = x.clamp(32.0, self.width - 32.0);
-        let clamped_y = y.clamp(24.0, self.height - 64.0);
+        let clamped_x = x.clamp(self.world_left + 24.0, self.world_right - 24.0);
+        let (vt, vb) = self.vertical_bounds_at(clamped_x);
+        let clamped_y = y.clamp(vt + 20.0, (vb - 56.0).max(vt + 32.0));
         for _ in 0..count {
             if self.foods.len() >= MAX_FOOD_PELLETS {
                 self.foods.remove(0);
             }
             self.foods.push(FoodPellet {
-                x: (clamped_x + self.rng.range_f32(-22.0, 22.0)).clamp(20.0, self.width - 20.0),
-                y: (clamped_y + self.rng.range_f32(-10.0, 10.0)).clamp(16.0, self.height - 48.0),
+                x: (clamped_x + self.rng.range_f32(-22.0, 22.0))
+                    .clamp(self.world_left + 16.0, self.world_right - 16.0),
+                y: (clamped_y + self.rng.range_f32(-10.0, 10.0))
+                    .clamp(vt + 14.0, (vb - 40.0).max(vt + 24.0)),
                 vy: self.rng.range_f32(26.0, 42.0),
                 sway_phase: self.rng.range_f32(0.0, TAU),
                 age: 0.0,
@@ -724,14 +873,17 @@ impl Aquarium {
         }
     }
 
-    /// Convenience helper for tray menu "Feed Fish" — sprinkles food near upper center.
+    /// Convenience helper for tray menu "Feed Fish" — sprinkles food on every active monitor.
     pub fn drop_food_from_top(&mut self) {
-        let x = self.rng.range_f32(self.width * 0.25, self.width * 0.75);
-        let y = self.height * 0.14;
-        self.drop_food_at(x, y, 5);
+        let vps = self.viewports.clone();
+        for vp in vps {
+            let x = vp.left + self.rng.range_f32(vp.width() * 0.25, vp.width() * 0.75);
+            let y = vp.top + vp.height() * 0.14;
+            self.drop_food_at(x, y, 4);
+        }
     }
 
-    /// Enqueue a webhook/CLI alert message to be towed across the screen by an ASCII whale.
+    /// Enqueue a webhook/CLI alert message to be towed across the entire shared tank by an ASCII whale.
     pub fn push_alert(&mut self, message: impl Into<String>) {
         let msg = message.into();
         if msg.trim().is_empty() {
@@ -744,27 +896,22 @@ impl Aquarium {
     }
 
     fn try_launch_pending_alerts(&mut self) {
+        let (common_top, common_bottom) = self.whale_vertical_range();
+        let common_h = (common_bottom - common_top).max(240.0);
+        let lane0 = common_top + (common_h * 0.16).clamp(48.0, 210.0);
+        let lane1 = common_top + (common_h * 0.34).clamp(168.0, 360.0);
+
         while self.active_whales.len() < MAX_ACTIVE_WHALES {
             let Some(msg) = self.pending_alerts.pop_front() else {
                 break;
             };
-            // Stagger vertical lanes so concurrent alerts never collide
-            let lane_idx = if self
-                .active_whales
-                .iter()
-                .any(|w| (w.y - self.height * 0.16).abs() < 80.0)
-            {
-                1
+            let lane_y = if self.active_whales.iter().any(|w| (w.y - lane0).abs() < 80.0) {
+                lane1
             } else {
-                0
-            };
-            let lane_y = if lane_idx == 0 {
-                (self.height * 0.16).clamp(48.0, 220.0)
-            } else {
-                (self.height * 0.34).clamp(168.0, 380.0)
+                lane0
             };
             self.active_whales
-                .push(AlertWhale::new(&msg, self.width + 36.0, lane_y));
+                .push(AlertWhale::new(&msg, self.world_right + 36.0, lane_y));
         }
     }
 
@@ -802,16 +949,27 @@ impl Aquarium {
         }
 
         let margin_x = 120.0_f32;
-        let margin_top = 64.0_f32;
-        let margin_bottom = (self.height * 0.16).max(120.0);
+        let wl = self.world_left;
+        let wr = self.world_right;
 
         let mut burst_bubbles: [(f32, f32); 8] = [(0.0, 0.0); 8];
         let mut burst_count = 0usize;
 
-        for pred in &mut self.predators {
+        for idx in 0..self.predators.len() {
+            let (px, pvx) = {
+                let p = &self.predators[idx];
+                (p.x, p.vx)
+            };
+            let look_x = (px + if pvx >= 0.0 { 160.0 } else { -160.0 }).clamp(wl + 16.0, wr - 16.0);
+            let (cur_top, cur_bot) = self.vertical_bounds_at(px);
+            let (next_top, next_bot) = self.vertical_bounds_at(look_x);
+            let safe_top = cur_top.max(next_top) + 64.0;
+            let safe_bot = (cur_bot.min(next_bot) - 125.0).max(safe_top + 80.0);
+
+            let pred = &mut self.predators[idx];
             let mut steer_x = 0.0_f32;
             let mut steer_y = 0.0_f32;
-            let mut max_speed = 72.0_f32;
+            let mut max_speed = 76.0_f32;
 
             match pred.state {
                 PredatorState::Cooldown(rem) => {
@@ -823,23 +981,22 @@ impl Aquarium {
                     } else {
                         pred.state = PredatorState::Cooldown(next);
                     }
-                    let target_vx = pred.preferred_dir_x * 54.0;
+                    let target_vx = pred.preferred_dir_x * 58.0;
                     let target_vy = ((pred.preferred_y - pred.y) * 0.4).clamp(-26.0, 26.0);
                     steer_x += (target_vx - pred.vx) * 1.1;
                     steer_y += (target_vy - pred.vy) * 1.1;
                 }
                 PredatorState::Patrol { scan_cooldown } => {
-                    let target_vx = pred.preferred_dir_x * 62.0;
+                    let target_vx = pred.preferred_dir_x * 66.0;
                     let target_vy = ((pred.preferred_y - pred.y) * 0.45).clamp(-30.0, 30.0);
                     steer_x += (target_vx - pred.vx) * 1.15;
                     steer_y += (target_vy - pred.vy) * 1.15;
 
                     let next_scan = scan_cooldown - dt;
                     if next_scan <= 0.0 {
-                        // Prefer chasing schooling small fish within 380px
                         let mut best_target: Option<usize> = None;
-                        let mut best_d2 = 380.0_f32 * 380.0_f32;
-                        for (idx, fish) in self.fishes.iter().enumerate() {
+                        let mut best_d2 = 420.0_f32 * 420.0_f32;
+                        for (fi, fish) in self.fishes.iter().enumerate() {
                             if !fish.species.is_schooling() && fish.species != FishSpecies::Classic
                             {
                                 continue;
@@ -849,7 +1006,7 @@ impl Aquarium {
                             let d2 = dx * dx + dy * dy;
                             if d2 < best_d2 && d2 > 55.0 * 55.0 {
                                 best_d2 = d2;
-                                best_target = Some(idx);
+                                best_target = Some(fi);
                             }
                         }
                         if let Some(target_idx) = best_target {
@@ -859,9 +1016,7 @@ impl Aquarium {
                             };
                         } else {
                             pred.state = PredatorState::Patrol { scan_cooldown: 1.2 };
-                            pred.preferred_y = self
-                                .rng
-                                .range_f32(margin_top + 24.0, (self.height - margin_bottom).max(140.0));
+                            pred.preferred_y = self.rng.range_f32(safe_top, safe_bot);
                         }
                     } else {
                         pred.state = PredatorState::Patrol {
@@ -870,7 +1025,7 @@ impl Aquarium {
                     }
                 }
                 PredatorState::Chase { target_idx, timer } => {
-                    max_speed = 152.0;
+                    max_speed = 158.0;
                     let next_timer = timer - dt;
                     if next_timer <= 0.0 || target_idx >= self.fishes.len() {
                         pred.state = PredatorState::Cooldown(self.rng.range_f32(5.5, 9.5));
@@ -881,16 +1036,13 @@ impl Aquarium {
                         let dist = (dx * dx + dy * dy).sqrt().max(1.0);
 
                         if dist < 44.0 {
-                            // Snap scatter burst — fish dart away safely, shark circles off
                             if burst_count + 3 <= burst_bubbles.len() {
                                 burst_bubbles[burst_count] = (target.x, target.y - 6.0);
                                 burst_bubbles[burst_count + 1] = (target.x + 12.0, target.y - 12.0);
                                 burst_bubbles[burst_count + 2] = (target.x - 10.0, target.y - 4.0);
                                 burst_count += 3;
                             }
-                            pred.preferred_y = self
-                                .rng
-                                .range_f32(margin_top + 24.0, (self.height - margin_bottom).max(140.0));
+                            pred.preferred_y = self.rng.range_f32(safe_top, safe_bot);
                             pred.state = PredatorState::Cooldown(self.rng.range_f32(6.0, 10.0));
                         } else {
                             let desired_vx = (dx / dist) * max_speed;
@@ -906,20 +1058,22 @@ impl Aquarium {
                 }
             }
 
-            // Soft boundary turnaround
-            let right_bound = self.width - margin_x;
-            let bottom_bound = (self.height - margin_bottom).max(margin_top + 80.0);
-            if pred.x < margin_x {
-                steer_x += 230.0 * ((margin_x - pred.x) / margin_x).max(0.25);
+            // Soft boundary turnaround only at outer world edges & smooth lookahead vertical steering
+            let left_bound = wl + margin_x;
+            let right_bound = wr - margin_x;
+            if pred.x < left_bound {
+                steer_x += 230.0 * ((left_bound - pred.x) / margin_x).max(0.25);
                 pred.preferred_dir_x = 1.0;
             } else if pred.x > right_bound {
                 steer_x -= 230.0 * ((pred.x - right_bound) / margin_x).max(0.25);
                 pred.preferred_dir_x = -1.0;
             }
-            if pred.y < margin_top {
-                steer_y += 180.0;
-            } else if pred.y > bottom_bound {
-                steer_y -= 180.0;
+            if pred.y < safe_top {
+                steer_y += 200.0;
+                pred.preferred_y = pred.preferred_y.max(safe_top + 20.0);
+            } else if pred.y > safe_bot {
+                steer_y -= 200.0;
+                pred.preferred_y = pred.preferred_y.min(safe_bot - 20.0);
             }
 
             pred.vx += steer_x * dt;
@@ -931,8 +1085,8 @@ impl Aquarium {
                 pred.vy *= scale;
             }
 
-            pred.x = (pred.x + pred.vx * dt).clamp(16.0, self.width - 32.0);
-            pred.y = (pred.y + pred.vy * dt).clamp(24.0, self.height - 64.0);
+            pred.x = (pred.x + pred.vx * dt).clamp(wl + 16.0, wr - 32.0);
+            pred.y = (pred.y + pred.vy * dt).clamp(cur_top + 24.0, (cur_bot - 64.0).max(cur_top + 48.0));
 
             if pred.vx > 14.0 {
                 pred.facing_right = true;
@@ -969,13 +1123,18 @@ impl Aquarium {
     }
 
     fn update_foods(&mut self, dt: f32) {
-        let floor_y = self.height - 28.0;
-        for food in &mut self.foods {
+        let wl = self.world_left;
+        let wr = self.world_right;
+        let time = self.time;
+        for idx in 0..self.foods.len() {
+            let fx = self.foods[idx].x;
+            let floor_y = self.vertical_bounds_at(fx).1 - 28.0;
+            let food = &mut self.foods[idx];
             food.age += dt;
             if food.y < floor_y {
                 food.y = (food.y + food.vy * dt).min(floor_y);
-                food.x = (food.x + (self.time * 2.4 + food.sway_phase).sin() * 14.0 * dt)
-                    .clamp(16.0, self.width - 16.0);
+                food.x = (food.x + (time * 2.4 + food.sway_phase).sin() * 14.0 * dt)
+                    .clamp(wl + 16.0, wr - 16.0);
             } else {
                 food.settled_time += dt;
             }
@@ -984,11 +1143,10 @@ impl Aquarium {
     }
 
     fn update_fishes(&mut self, dt: f32) {
-        // Snapshot positions/velocities/species for allocation-free boids calculations
         let count = self.fishes.len();
         let margin_x = 96.0_f32;
-        let margin_top = 48.0_f32;
-        let margin_bottom = (self.height * 0.13).max(96.0);
+        let wl = self.world_left;
+        let wr = self.world_right;
 
         let mut new_bubbles: [(f32, f32); 8] = [(0.0, 0.0); 8];
         let mut new_bubble_count = 0usize;
@@ -998,6 +1156,12 @@ impl Aquarium {
                 let f = &self.fishes[i];
                 (f.x, f.y, f.vx, f.vy, f.species, f.facing_right)
             };
+
+            let look_x = (fx + if fvx >= 0.0 { 145.0 } else { -145.0 }).clamp(wl + 12.0, wr - 12.0);
+            let (cur_top, cur_bot) = self.vertical_bounds_at(fx);
+            let (next_top, next_bot) = self.vertical_bounds_at(look_x);
+            let safe_top = cur_top.max(next_top) + 48.0;
+            let safe_bot = (cur_bot.min(next_bot) - 102.0).max(safe_top + 60.0);
 
             // 1. Flocking & school avoidance (stronger Boids for schooling species)
             let is_schooler = fspecies.is_schooling();
@@ -1028,7 +1192,6 @@ impl Aquarium {
                 }
                 let dist = dist_sq.sqrt();
 
-                // Personal-space separation (tighter within a school, wider between different species)
                 let local_sep = if other.species == fspecies {
                     sep_radius
                 } else {
@@ -1040,7 +1203,6 @@ impl Aquarium {
                     sep_y += (dy / dist) * strength * 100.0;
                 }
 
-                // Alignment + cohesion within the same species
                 if other.species == fspecies && dist < neighbor_radius {
                     ali_x += other.vx;
                     ali_y += other.vy;
@@ -1071,7 +1233,6 @@ impl Aquarium {
                 steer_x += (center_x - fx) * coh_w;
                 steer_y += (center_y - fy) * (coh_w * 0.85);
 
-                // Gently harmonize school cruise heading & depth so the school sweeps together
                 if is_schooler {
                     let school_dir = avg_pref_dir / school_neighbors;
                     let school_y = avg_pref_y / school_neighbors;
@@ -1097,7 +1258,6 @@ impl Aquarium {
                     let urgency = ((fear_r - dist) / fear_r).clamp(0.25, 1.0);
                     let nx = dx / dist;
                     let ny = dy / dist;
-                    // Fan-out perpendicular component gives dramatic school scatter burst
                     let fan_sign = if (i & 1) == 0 { 1.0 } else { -1.0 };
                     let scatter_x = nx - ny * 0.35 * fan_sign;
                     let scatter_y = ny + nx * 0.35 * fan_sign;
@@ -1111,10 +1271,10 @@ impl Aquarium {
                 }
             }
 
-            // 2. Interactive food detection & pursuit (suppressed while actively fleeing predator)
+            // 2. Interactive food detection & pursuit across the unified tank
             let mut chasing_food = false;
             let mut nearest_food_idx: Option<usize> = None;
-            let mut nearest_dist_sq = 540.0_f32 * 540.0_f32;
+            let mut nearest_dist_sq = 560.0_f32 * 560.0_f32;
 
             if !fleeing {
                 for (fi, food) in self.foods.iter().enumerate() {
@@ -1139,7 +1299,6 @@ impl Aquarium {
                 let dist = nearest_dist_sq.sqrt().max(1.0);
 
                 if dist < 28.0 {
-                    // Consume the food pellet!
                     food.eaten = true;
                     self.fishes[i].eating_timer = 0.45;
                     if new_bubble_count + 2 <= new_bubbles.len() {
@@ -1160,12 +1319,9 @@ impl Aquarium {
             let fish = &mut self.fishes[i];
             fish.wander_timer -= dt;
             if fish.wander_timer <= 0.0 {
-                fish.wander_timer = self.rng.range_f32(3.0, 8.5);
-                // Occasionally change cruise depth or gently reverse course
-                fish.preferred_y = self
-                    .rng
-                    .range_f32(margin_top + 20.0, (self.height - margin_bottom).max(110.0));
-                if self.rng.next_f32() < 0.25 {
+                fish.wander_timer = self.rng.range_f32(3.5, 9.5);
+                fish.preferred_y = self.rng.range_f32(safe_top + 16.0, safe_bot);
+                if self.rng.next_f32() < 0.22 {
                     fish.preferred_dir_x = -fish.preferred_dir_x;
                 }
             }
@@ -1177,12 +1333,12 @@ impl Aquarium {
                 steer_y += (target_vy - fish.vy) * 1.15;
             }
 
-            // 4. Soft boundary turnaround (gradual steering away from edges)
-            let right_bound = self.width - margin_x;
-            let bottom_bound = (self.height - margin_bottom).max(margin_top + 60.0);
+            // 4. Soft boundary turnaround ONLY at outermost left/right edges; smooth Y transition across seams
+            let left_bound = wl + margin_x;
+            let right_bound = wr - margin_x;
 
-            if fish.x < margin_x {
-                let factor = (margin_x - fish.x) / margin_x;
+            if fish.x < left_bound {
+                let factor = (left_bound - fish.x) / margin_x;
                 steer_x += 220.0 * factor.max(0.25);
                 fish.preferred_dir_x = 1.0;
             } else if fish.x > right_bound {
@@ -1191,19 +1347,19 @@ impl Aquarium {
                 fish.preferred_dir_x = -1.0;
             }
 
-            if fish.y < margin_top {
-                let factor = (margin_top - fish.y) / margin_top;
-                steer_y += 180.0 * factor.max(0.25);
-            } else if fish.y > bottom_bound {
-                let factor = (fish.y - bottom_bound) / margin_bottom;
-                steer_y -= 180.0 * factor.max(0.25);
+            if fish.y < safe_top {
+                let factor = ((safe_top - fish.y) / 64.0).clamp(0.25, 1.5);
+                steer_y += 200.0 * factor;
+                fish.preferred_y = fish.preferred_y.max(safe_top + 12.0);
+            } else if fish.y > safe_bot {
+                let factor = ((fish.y - safe_bot) / 96.0).clamp(0.25, 1.5);
+                steer_y -= 200.0 * factor;
+                fish.preferred_y = fish.preferred_y.min(safe_bot - 12.0);
             }
 
-            // Integrate acceleration smoothly
             fish.vx += steer_x * dt;
             fish.vy += steer_y * dt;
 
-            // Clamp velocity to natural aquatic range (faster sprint while panicked/fleeing)
             let is_panicked = fish.panic_timer > 0.0 || fleeing;
             let max_spd = if is_panicked {
                 fspecies.base_speed() * 2.25
@@ -1226,17 +1382,15 @@ impl Aquarium {
                 fish.vx += dir * 28.0 * dt;
             }
 
-            fish.x = (fish.x + fish.vx * dt).clamp(8.0, self.width - 24.0);
-            fish.y = (fish.y + fish.vy * dt).clamp(16.0, self.height - 48.0);
+            fish.x = (fish.x + fish.vx * dt).clamp(wl + 8.0, wr - 24.0);
+            fish.y = (fish.y + fish.vy * dt).clamp(cur_top + 16.0, (cur_bot - 48.0).max(cur_top + 32.0));
 
-            // Hysteresis on facing direction prevents horizontal flicker at low vx
             if fish.vx > 10.0 {
                 fish.facing_right = true;
             } else if fish.vx < -10.0 {
                 fish.facing_right = false;
             }
 
-            // Tail / fin animation speed scales smoothly with swimming velocity & panic
             let panic_boost = if is_panicked { 1.45 } else { 1.0 };
             let speed_norm = (speed_sq.sqrt() / fspecies.base_speed()).clamp(0.6, 2.4);
             fish.anim_timer += dt * (2.6 * speed_norm * panic_boost);
@@ -1252,7 +1406,6 @@ impl Aquarium {
                 fish.panic_timer = (fish.panic_timer - dt).max(0.0);
             }
 
-            // Occasional mouth bubbles
             fish.bubble_cooldown -= dt;
             if fish.bubble_cooldown <= 0.0 {
                 fish.bubble_cooldown = self.rng.range_f32(5.5, 15.0);
@@ -1270,27 +1423,33 @@ impl Aquarium {
     }
 
     fn update_jellyfishes(&mut self, dt: f32) {
-        let min_y = 64.0;
-        let max_y = (self.height - 150.0).max(160.0);
+        let wl = self.world_left;
+        let wr = self.world_right;
+        let time = self.time;
 
-        for jelly in &mut self.jellyfishes {
+        for idx in 0..self.jellyfishes.len() {
+            let jx = self.jellyfishes[idx].x;
+            let (vt, vb) = self.vertical_bounds_at(jx);
+            let min_y = vt + 64.0;
+            let max_y = (vb - 150.0).max(min_y + 80.0);
+
+            let jelly = &mut self.jellyfishes[idx];
             jelly.pulse_phase = (jelly.pulse_phase + dt * jelly.pulse_freq) % TAU;
             let pulse = jelly.pulse_phase.sin();
-            // Upward propulsion burst on contraction, slow graceful sink on relaxation
             let target_vy = if pulse > 0.25 { -24.0 * pulse } else { 11.0 };
             jelly.vy += (target_vy - jelly.vy) * 2.5 * dt;
 
-            let current_x = (self.time * 0.45 + jelly.drift_phase).sin() * 14.0;
+            let current_x = (time * 0.45 + jelly.drift_phase).sin() * 14.0;
             jelly.vx += (current_x - jelly.vx) * 0.9 * dt;
 
             jelly.x += jelly.vx * dt;
             jelly.y += jelly.vy * dt;
 
-            if jelly.x < 48.0 {
-                jelly.x = 48.0;
+            if jelly.x < wl + 48.0 {
+                jelly.x = wl + 48.0;
                 jelly.vx = jelly.vx.abs().max(8.0);
-            } else if jelly.x > self.width - 96.0 {
-                jelly.x = self.width - 96.0;
+            } else if jelly.x > wr - 96.0 {
+                jelly.x = wr - 96.0;
                 jelly.vx = -jelly.vx.abs().max(8.0);
             }
 
@@ -1330,39 +1489,41 @@ impl Aquarium {
             self.spawn_bubble(bx, by);
         }
 
-        // Remove whales once the entire towed banner has exited off the left edge
+        // Remove whales only once the entire towed banner exits off the leftmost monitor
+        let left_exit = self.world_left - 80.0;
         self.active_whales
-            .retain(|w| w.x + (w.total_chars as f32) * 14.0 > -80.0);
+            .retain(|w| w.x + (w.total_chars as f32) * 14.0 > left_exit);
     }
 
     fn update_bubbles(&mut self, dt: f32) {
-        // Gentle ambient bubbles rising from bottom seaweeds
         self.ambient_bubble_timer -= dt;
         if self.ambient_bubble_timer <= 0.0 {
-            self.ambient_bubble_timer = self.rng.range_f32(0.7, 1.9);
+            let rate = (1.0 / self.viewports.len().max(1) as f32).clamp(0.35, 1.0);
+            self.ambient_bubble_timer = self.rng.range_f32(0.7 * rate, 1.9 * rate);
             if !self.seaweeds.is_empty() {
                 let idx = self.rng.range_usize(0, self.seaweeds.len());
                 let sw = &self.seaweeds[idx];
                 let bx = sw.x + self.rng.range_f32(-6.0, 10.0);
-                let by = self.height - 48.0;
+                let by = sw.base_y - 42.0;
                 self.spawn_bubble(bx, by);
             }
         }
 
+        let wt = self.world_top - 24.0;
         for b in &mut self.bubbles {
             b.age += dt;
             b.y -= b.vy * dt;
             b.x += (self.time * 3.2 + b.wobble_phase).sin() * 14.0 * dt;
         }
-        self.bubbles
-            .retain(|b| b.y > -20.0 && b.age < b.max_age);
+        self.bubbles.retain(|b| b.y > wt && b.age < b.max_age);
     }
 
-    /// Emit all visible ASCII lines for the current frame with ZERO heap allocations.
+    /// Emit all visible ASCII lines intersecting a specific monitor `vp` (zero heap allocations).
     ///
-    /// Callback parameters: `(x_px, y_px, text, rgb, alpha)`.
-    pub fn emit_draw_commands<F>(
+    /// Emits viewport-local pixel coordinates `(x_px, y_px, text, rgb, alpha)`.
+    pub fn emit_draw_commands_for_viewport<F>(
         &self,
+        vp: ViewportRect,
         cell_w: f32,
         cell_h: f32,
         ghost_mode: bool,
@@ -1371,9 +1532,17 @@ impl Aquarium {
         F: FnMut(i32, i32, &str, Rgb, u8),
     {
         let palette = self.theme.palette();
+        let ox = vp.left;
+        let oy = vp.top;
+        let vw = vp.width();
+        let vh = vp.height();
+        let margin_cull = 180.0_f32;
 
-        // 1. Bottom swaying seaweeds
+        // 1. Bottom swaying seaweeds anchored to this monitor
         for sw in &self.seaweeds {
+            if sw.x < vp.left - 32.0 || sw.x > vp.right + 32.0 {
+                continue;
+            }
             for seg in 0..sw.segments {
                 let phase = self.time * sw.freq + sw.phase + (seg as f32) * 0.58;
                 let sway = phase.sin();
@@ -1393,8 +1562,8 @@ impl Aquarium {
                     "|"
                 };
 
-                let px = (sw.x + sway * (seg as f32) * 1.45).round() as i32;
-                let py = (self.height - 6.0 - ((seg + 1) as f32) * cell_h).round() as i32;
+                let px = (sw.x - ox + sway * (seg as f32) * 1.45).round() as i32;
+                let py = (sw.base_y - oy - ((seg + 1) as f32) * cell_h).round() as i32;
                 let color = if seg + 2 >= sw.segments {
                     palette.seaweed_tip
                 } else {
@@ -1410,8 +1579,11 @@ impl Aquarium {
             }
         }
 
-        // 2. Rising bubbles (fade smoothly near the surface)
+        // 2. Rising bubbles
         for b in &self.bubbles {
+            if b.x < vp.left - 24.0 || b.x > vp.right + 24.0 || b.y < vp.top - 24.0 || b.y > vp.bottom + 24.0 {
+                continue;
+            }
             let symbol = if b.age < 1.2 {
                 "."
             } else if b.age < 3.0 {
@@ -1421,14 +1593,18 @@ impl Aquarium {
             } else {
                 "O"
             };
-            let surface_fade = ((b.y / (self.height * 0.16)).clamp(0.0, 1.0) * 200.0) as u8;
+            let local_y = b.y - oy;
+            let surface_fade = ((local_y / (vh * 0.16)).clamp(0.0, 1.0) * 200.0) as u8;
             let life_fade = (((b.max_age - b.age) / 1.5).clamp(0.0, 1.0) * 200.0) as u8;
             let alpha = surface_fade.min(life_fade).max(30);
-            emit(b.x.round() as i32, b.y.round() as i32, symbol, palette.bubble, alpha);
+            emit((b.x - ox).round() as i32, local_y.round() as i32, symbol, palette.bubble, alpha);
         }
 
         // 3. Sinking food pellets
         for f in &self.foods {
+            if f.x < vp.left - 24.0 || f.x > vp.right + 24.0 || f.y < vp.top - 24.0 || f.y > vp.bottom + 24.0 {
+                continue;
+            }
             let symbol = if f.settled_time > 0.0 {
                 "."
             } else if ((self.time * 4.0 + f.sway_phase) as i32) & 1 == 0 {
@@ -1441,11 +1617,14 @@ impl Aquarium {
             } else {
                 245
             };
-            emit(f.x.round() as i32, f.y.round() as i32, symbol, palette.food, fade);
+            emit((f.x - ox).round() as i32, (f.y - oy).round() as i32, symbol, palette.food, fade);
         }
 
         // 4. Drifting translucent jellyfish
         for jelly in &self.jellyfishes {
+            if jelly.x < vp.left - margin_cull || jelly.x > vp.right + margin_cull {
+                continue;
+            }
             let frame_idx = if jelly.pulse_phase < 1.6 {
                 1
             } else if jelly.pulse_phase < 3.9 {
@@ -1454,8 +1633,8 @@ impl Aquarium {
                 0
             };
             let lines = Jellyfish::FRAMES[frame_idx];
-            let base_x = jelly.x.round() as i32;
-            let base_y = jelly.y.round() as i32;
+            let base_x = (jelly.x - ox).round() as i32;
+            let base_y = (jelly.y - oy).round() as i32;
             for (row, &line) in lines.iter().enumerate() {
                 let alpha = if row < 2 { 215 } else { 175 };
                 emit(
@@ -1468,8 +1647,11 @@ impl Aquarium {
             }
         }
 
-        // 5. Swimming ASCII fish
+        // 5. Swimming ASCII fish (seamless seam crossing!)
         for fish in &self.fishes {
+            if fish.x < vp.left - margin_cull || fish.x > vp.right + margin_cull {
+                continue;
+            }
             let bob_y = (self.time * fish.bob_freq + fish.bob_phase).sin() * fish.bob_amp;
             let eating = fish.eating_timer > 0.0;
             let lines = fish
@@ -1477,8 +1659,8 @@ impl Aquarium {
                 .sprite(fish.facing_right, fish.anim_frame, eating);
             let half_w = (fish.species.approx_char_width() as f32 * cell_w) * 0.5;
             let half_h = (fish.species.line_count() as f32 * cell_h) * 0.5;
-            let base_x = (fish.x - half_w).round() as i32;
-            let base_y = (fish.y + bob_y - half_h).round() as i32;
+            let base_x = (fish.x - ox - half_w).round() as i32;
+            let base_y = (fish.y - oy + bob_y - half_h).round() as i32;
             let color = palette.fish_colors[fish.color_idx % palette.fish_colors.len()];
 
             for (row, &line) in lines.iter().enumerate() {
@@ -1494,12 +1676,15 @@ impl Aquarium {
 
         // 5b. Patrolling / hunting ASCII predator sharks
         for pred in &self.predators {
+            if pred.x < vp.left - margin_cull || pred.x > vp.right + margin_cull {
+                continue;
+            }
             let bob_y = pred.bob_phase.sin() * 4.5;
             let lines = pred.sprite();
             let half_w = (Predator::APPROX_CHAR_WIDTH * cell_w) * 0.5;
             let half_h = (Predator::LINE_COUNT * cell_h) * 0.5;
-            let base_x = (pred.x - half_w).round() as i32;
-            let base_y = (pred.y + bob_y - half_h).round() as i32;
+            let base_x = (pred.x - ox - half_w).round() as i32;
+            let base_y = (pred.y - oy + bob_y - half_h).round() as i32;
             let color = if pred.is_lunging() {
                 palette.predator_lunge
             } else {
@@ -1517,11 +1702,15 @@ impl Aquarium {
             }
         }
 
-        // 6. Alert Whales towing CLI / Webhook banners
+        // 6. Alert Whales towing CLI / Webhook banners seamlessly across all monitors
         for whale in &self.active_whales {
+            let whale_px_w = (whale.total_chars as f32) * cell_w + 48.0;
+            if whale.x > vp.right + 48.0 || whale.x + whale_px_w < vp.left - 48.0 {
+                continue;
+            }
             let bob_y = whale.bob_phase.sin() * 6.0;
-            let bx = whale.x.round() as i32;
-            let by = (whale.y + bob_y).round() as i32;
+            let bx = (whale.x - ox).round() as i32;
+            let by = (whale.y - oy + bob_y).round() as i32;
             let row_h = cell_h.round() as i32;
 
             let (spout0, spout1, tail_top, tail_mid, wave) = if whale.anim_frame == 0 {
@@ -1556,10 +1745,69 @@ impl Aquarium {
         if !ghost_mode {
             let hint = "[ FEEDING MODE: Left-Click desktop to drop food | Right-Click -> Ghost Mode ]";
             let hint_w = (hint.len() as f32) * cell_w;
-            let hx = ((self.width - hint_w) * 0.5).max(16.0).round() as i32;
+            let hx = ((vw - hint_w) * 0.5).max(16.0).round() as i32;
             emit(hx, 14, hint, palette.hud, 235);
         }
     }
+}
+
+fn vertical_bounds_in(viewports: &[ViewportRect], x: f32) -> (f32, f32) {
+    let mut found = false;
+    let mut min_top = f32::INFINITY;
+    let mut max_bottom = f32::NEG_INFINITY;
+
+    for vp in viewports {
+        if x >= vp.left && x <= vp.right {
+            found = true;
+            min_top = min_top.min(vp.top);
+            max_bottom = max_bottom.max(vp.bottom);
+        }
+    }
+    if found {
+        return (min_top, max_bottom);
+    }
+
+    let mut best_vp = viewports[0];
+    let mut best_dist = f32::INFINITY;
+    for &vp in viewports {
+        let d = if x < vp.left {
+            vp.left - x
+        } else {
+            x - vp.right
+        };
+        if d < best_dist {
+            best_dist = d;
+            best_vp = vp;
+        }
+    }
+    (best_vp.top, best_vp.bottom)
+}
+
+fn normalize_viewports(mut viewports: Vec<ViewportRect>) -> Vec<ViewportRect> {
+    viewports.retain(|vp| vp.right > vp.left && vp.bottom > vp.top);
+    if viewports.is_empty() {
+        viewports.push(ViewportRect {
+            left: 0.0,
+            top: 0.0,
+            right: 1920.0,
+            bottom: 1080.0,
+        });
+    }
+    viewports
+}
+
+fn compute_world_bounds(viewports: &[ViewportRect]) -> (f32, f32, f32, f32) {
+    let mut wl = f32::INFINITY;
+    let mut wt = f32::INFINITY;
+    let mut wr = f32::NEG_INFINITY;
+    let mut wb = f32::NEG_INFINITY;
+    for vp in viewports {
+        wl = wl.min(vp.left);
+        wt = wt.min(vp.top);
+        wr = wr.max(vp.right);
+        wb = wb.max(vp.bottom);
+    }
+    (wl, wt, wr, wb)
 }
 
 #[cfg(test)]
@@ -1663,6 +1911,71 @@ mod tests {
 
         aq.set_predator_enabled(false);
         assert!(aq.predators.is_empty());
+    }
+
+    #[test]
+    fn unified_dual_monitor_tank_allows_cross_monitor_swimming() {
+        let secondary = ViewportRect {
+            left: -2560.0,
+            top: -130.0,
+            right: 0.0,
+            bottom: 1410.0,
+        };
+        let primary = ViewportRect {
+            left: 0.0,
+            top: 0.0,
+            right: 1920.0,
+            bottom: 1032.0,
+        };
+        let mut aq = Aquarium::new_with_viewports(vec![primary, secondary], 2026);
+        assert!(aq.fish_count() >= 24, "Dual-monitor tank should scale fish count up");
+        assert_eq!(aq.predators.len(), 2, "Wide dual-monitor tank should have 2 sharks");
+
+        // Place a fish near the seam on the secondary monitor swimming right toward primary
+        aq.fishes[0].x = -40.0;
+        aq.fishes[0].y = 400.0;
+        aq.fishes[0].vx = 90.0;
+        aq.fishes[0].preferred_dir_x = 1.0;
+
+        for _ in 0..45 {
+            aq.update(1.0 / 30.0);
+        }
+        assert!(
+            aq.fishes[0].x > 0.0,
+            "Fish should swim seamlessly across X=0 from secondary monitor to primary monitor"
+        );
+    }
+
+    #[test]
+    fn unified_whale_swims_across_all_monitors() {
+        let secondary = ViewportRect {
+            left: -2560.0,
+            top: -130.0,
+            right: 0.0,
+            bottom: 1410.0,
+        };
+        let primary = ViewportRect {
+            left: 0.0,
+            top: 0.0,
+            right: 1920.0,
+            bottom: 1032.0,
+        };
+        let mut aq = Aquarium::new_with_viewports(vec![primary, secondary], 77);
+        aq.push_alert("dual monitor whale");
+        assert_eq!(aq.active_whale_count(), 1);
+        assert!(aq.active_whales[0].x > 1920.0);
+
+        let mut crossed_into_secondary = false;
+        for _ in 0..1400 {
+            aq.update(1.0 / 30.0);
+            if let Some(w) = aq.active_whales.first() {
+                if w.x < -100.0 {
+                    crossed_into_secondary = true;
+                }
+            }
+        }
+        assert!(crossed_into_secondary, "Whale should cross from primary into secondary monitor");
+        assert_eq!(aq.active_whale_count(), 0, "Whale should exit past leftmost edge");
     }
 
     #[test]

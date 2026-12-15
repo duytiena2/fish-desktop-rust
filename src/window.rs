@@ -63,7 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
-use crate::aquarium::{Aquarium, Rgb, Theme};
+use crate::aquarium::{Aquarium, Rgb, Theme, ViewportRect};
 use crate::ipc::IpcServer;
 
 const TIMER_FRAME_ID: usize = 1;
@@ -455,11 +455,21 @@ impl LayeredCanvas {
     fn render_and_present(
         &mut self,
         hwnd: HWND,
-        win_origin: POINT,
+        work: RECT,
         aquarium: &Aquarium,
         atlas: &mut GlyphAtlas,
         ghost_mode: bool,
     ) {
+        let win_origin = POINT {
+            x: work.left,
+            y: work.top,
+        };
+        let viewport = ViewportRect {
+            left: work.left as f32,
+            top: work.top as f32,
+            right: work.right as f32,
+            bottom: work.bottom as f32,
+        };
         let w = self.width;
         let h = self.height;
         let bg = self.bg_pixel;
@@ -495,13 +505,18 @@ impl LayeredCanvas {
             }
         }
 
-        // 2. Blit every visible ASCII text line from the shared GDI glyph atlas
+        // 2. Blit every visible ASCII text line intersecting this monitor's viewport
         self.curr_rects.clear();
         let bits_ptr = self.bits;
         let curr_rects = &mut self.curr_rects;
         let min_alpha = if ghost_mode { 0u8 } else { 1u8 };
 
-        aquarium.emit_draw_commands(cw as f32, ch as f32, ghost_mode, |x, y, text, rgb, alpha| {
+        aquarium.emit_draw_commands_for_viewport(
+            viewport,
+            cw as f32,
+            ch as f32,
+            ghost_mode,
+            |x, y, text, rgb, alpha| {
             let char_count = text.chars().count() as i32;
             if char_count == 0 || alpha == 0 {
                 return;
@@ -550,7 +565,8 @@ impl LayeredCanvas {
                 );
                 blit_mask_premul(pixels, w, h, gx, y, cw, ch, mask, rgb, alpha, min_alpha);
             }
-        });
+        },
+        );
 
         // 3. Present to DWM using UpdateLayeredWindowIndirect (only uploading dirty sub-rect)
         if self.force_full_update || union_dirty.is_some() {
@@ -844,22 +860,18 @@ fn create_procedural_fish_icon() -> HICON {
     }
 }
 
-/// One desktop-level layered aquarium surface per active monitor.
+/// One desktop-level layered viewport window per active monitor (sharing the unified `Aquarium`).
 struct OverlaySurface {
     hwnd: HWND,
     work: RECT,
     canvas: LayeredCanvas,
-    aquarium: Aquarium,
 }
 
 impl OverlaySurface {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         hinstance: HINSTANCE,
         desktop_owner: Option<HWND>,
         work: RECT,
-        theme: Theme,
-        seed: u64,
         ghost_mode: bool,
         state_ptr: *mut AppState,
     ) -> Result<Self, String> {
@@ -900,30 +912,9 @@ impl OverlaySurface {
             );
 
             let canvas = LayeredCanvas::new(width, height, ghost_mode)?;
-            let mut aquarium = Aquarium::new(width as f32, height as f32, seed);
-            aquarium.set_theme(theme);
 
-            Ok(Self {
-                hwnd,
-                work,
-                canvas,
-                aquarium,
-            })
+            Ok(Self { hwnd, work, canvas })
         }
-    }
-
-    fn origin(&self) -> POINT {
-        POINT {
-            x: self.work.left,
-            y: self.work.top,
-        }
-    }
-
-    fn contains_screen_point(&self, pt: POINT) -> bool {
-        pt.x >= self.work.left
-            && pt.x < self.work.right
-            && pt.y >= self.work.top
-            && pt.y < self.work.bottom
     }
 
     fn pin_to_bottom(&self) {
@@ -960,6 +951,7 @@ struct AppState {
     monitors: Vec<MonitorInfo>,
     display_mode: DisplayMode,
     surfaces: Vec<OverlaySurface>,
+    aquarium: Aquarium,
     atlas: GlyphAtlas,
     theme: Theme,
     ipc: IpcServer,
@@ -967,7 +959,6 @@ struct AppState {
     ghost_mode: bool,
     click_desktop_to_feed: bool,
     predator_enabled: bool,
-    base_seed: u64,
     last_tick: Instant,
     taskbar_created_msg: u32,
 }
@@ -989,34 +980,35 @@ impl AppState {
             }
         };
 
-        for (i, mon_idx) in selected_indices.into_iter().enumerate() {
+        let mut active_viewports = Vec::with_capacity(selected_indices.len());
+        for mon_idx in selected_indices {
             let mon = self.monitors[mon_idx];
-            let seed = self
-                .base_seed
-                .wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            if let Ok(mut surface) = OverlaySurface::new(
+            if let Ok(surface) = OverlaySurface::new(
                 self.hinstance,
                 self.desktop_owner,
                 mon.work,
-                self.theme,
-                seed,
                 self.ghost_mode,
                 self_ptr,
             ) {
-                surface.aquarium.set_predator_enabled(self.predator_enabled);
-                if let Some(alert) = initial_alert {
-                    surface.aquarium.push_alert(alert);
-                }
-                surface.canvas.render_and_present(
-                    surface.hwnd,
-                    surface.origin(),
-                    &surface.aquarium,
-                    &mut self.atlas,
-                    self.ghost_mode,
-                );
+                active_viewports.push(ViewportRect {
+                    left: mon.work.left as f32,
+                    top: mon.work.top as f32,
+                    right: mon.work.right as f32,
+                    bottom: mon.work.bottom as f32,
+                });
                 self.surfaces.push(surface);
             }
         }
+
+        if !active_viewports.is_empty() {
+            self.aquarium.reconfigure_viewports(active_viewports);
+        }
+        self.aquarium.set_theme(self.theme);
+        self.aquarium.set_predator_enabled(self.predator_enabled);
+        if let Some(alert) = initial_alert {
+            self.aquarium.push_alert(alert);
+        }
+        self.render_all();
     }
 
     fn set_ghost_mode(&mut self, enabled: bool) {
@@ -1052,15 +1044,9 @@ impl AppState {
 
     fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+        self.aquarium.set_theme(theme);
         for surface in &mut self.surfaces {
-            surface.aquarium.set_theme(theme);
             surface.canvas.force_full_update = true;
-        }
-    }
-
-    fn push_alert_all(&mut self, msg: &str) {
-        for surface in &mut self.surfaces {
-            surface.aquarium.push_alert(msg);
         }
     }
 
@@ -1229,24 +1215,14 @@ impl AppState {
             IDM_TOGGLE_CLICK_FEED => self.click_desktop_to_feed = !self.click_desktop_to_feed,
             IDM_TOGGLE_PREDATOR => {
                 self.predator_enabled = !self.predator_enabled;
-                for surface in &mut self.surfaces {
-                    surface.aquarium.set_predator_enabled(self.predator_enabled);
-                }
+                self.aquarium.set_predator_enabled(self.predator_enabled);
             }
-            IDM_FEED_FISH => {
-                for surface in &mut self.surfaces {
-                    surface.aquarium.drop_food_from_top();
-                }
-            }
-            IDM_SPAWN_FISH => {
-                for surface in &mut self.surfaces {
-                    surface.aquarium.spawn_random_fish();
-                }
-            }
+            IDM_FEED_FISH => self.aquarium.drop_food_from_top(),
+            IDM_SPAWN_FISH => self.aquarium.spawn_random_fish(),
             IDM_THEME_MATRIX => self.set_theme(Theme::MatrixGreen),
             IDM_THEME_AMBER => self.set_theme(Theme::AmberTerminal),
             IDM_THEME_OCEAN => self.set_theme(Theme::OceanCyan),
-            IDM_TEST_ALERT => self.push_alert_all("cargo build done"),
+            IDM_TEST_ALERT => self.aquarium.push_alert("cargo build done"),
             IDM_DISPLAY_ALL => {
                 self.display_mode = DisplayMode::AllMonitors;
                 self.rebuild_surfaces(None, self_ptr);
@@ -1270,12 +1246,10 @@ impl AppState {
         let mut pending = Vec::new();
         self.ipc.drain_alerts(|msg| pending.push(msg));
         for msg in pending {
-            self.push_alert_all(&msg);
+            self.aquarium.push_alert(msg);
         }
 
-        for surface in &mut self.surfaces {
-            surface.aquarium.update(dt);
-        }
+        self.aquarium.update(dt);
         self.render_all();
     }
 
@@ -1283,8 +1257,8 @@ impl AppState {
         for surface in &mut self.surfaces {
             surface.canvas.render_and_present(
                 surface.hwnd,
-                surface.origin(),
-                &surface.aquarium,
+                surface.work,
+                &self.aquarium,
                 &mut self.atlas,
                 self.ghost_mode,
             );
@@ -1292,25 +1266,15 @@ impl AppState {
     }
 
     fn feed_at_screen_point(&mut self, pt: POINT, count: usize) {
-        for surface in &mut self.surfaces {
-            if surface.contains_screen_point(pt) {
-                let local_x = (pt.x - surface.work.left) as f32;
-                let local_y = (pt.y - surface.work.top) as f32;
-                surface.aquarium.drop_food_at(local_x, local_y, count);
-                return;
-            }
-        }
-        if let Some(first) = self.surfaces.first_mut() {
-            first.aquarium.drop_food_from_top();
-        }
+        self.aquarium.drop_food_at(pt.x as f32, pt.y as f32, count);
     }
 
     fn feed_at_cursor(&mut self, count: usize) {
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_ok() {
             self.feed_at_screen_point(pt, count);
-        } else if let Some(first) = self.surfaces.first_mut() {
-            first.aquarium.drop_food_from_top();
+        } else {
+            self.aquarium.drop_food_from_top();
         }
     }
 }
@@ -1474,6 +1438,19 @@ pub fn run_overlay(initial_theme: Theme, initial_alert: Option<String>) -> Resul
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0xCAFE_BABE_1234_5678);
 
+        let initial_monitors = enumerate_monitors();
+        let initial_viewports: Vec<ViewportRect> = initial_monitors
+            .iter()
+            .map(|m| ViewportRect {
+                left: m.work.left as f32,
+                top: m.work.top as f32,
+                right: m.work.right as f32,
+                bottom: m.work.bottom as f32,
+            })
+            .collect();
+        let mut aquarium = Aquarium::new_with_viewports(initial_viewports, base_seed);
+        aquarium.set_theme(initial_theme);
+
         let ipc = IpcServer::start();
         let tray = TrayIcon::new(controller_hwnd);
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
@@ -1482,9 +1459,10 @@ pub fn run_overlay(initial_theme: Theme, initial_alert: Option<String>) -> Resul
             controller_hwnd,
             hinstance,
             desktop_owner,
-            monitors: Vec::new(),
+            monitors: initial_monitors,
             display_mode: DisplayMode::AllMonitors,
             surfaces: Vec::with_capacity(4),
+            aquarium,
             atlas,
             theme: initial_theme,
             ipc,
@@ -1492,7 +1470,6 @@ pub fn run_overlay(initial_theme: Theme, initial_alert: Option<String>) -> Resul
             ghost_mode: true,
             click_desktop_to_feed: true,
             predator_enabled: true,
-            base_seed,
             last_tick: Instant::now(),
             taskbar_created_msg,
         });
