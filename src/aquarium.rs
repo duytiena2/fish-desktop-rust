@@ -333,7 +333,7 @@ pub struct Fish {
     pub bubble_cooldown: f32,
 }
 
-/// Floating ASCII text effect (`*chomp*`, `*crunch*`, `gulp`, `yum`) when a fish eats.
+/// Floating ASCII text effect (`*chomp*`, `*crunch*`, `gulp`, `yum`, `*shiny!*`) when a fish eats or spawns.
 #[derive(Debug, Clone)]
 pub struct EatPopup {
     pub x: f32,
@@ -344,6 +344,8 @@ pub struct EatPopup {
     pub text: &'static str,
     pub age: f32,
     pub max_age: f32,
+    /// Optional fish index to track smoothly above the fish (used for `*shiny!*`).
+    pub follow_fish: Option<usize>,
 }
 
 /// Hunting state machine for the patrolling ASCII shark predator.
@@ -1070,17 +1072,79 @@ impl Aquarium {
         self.total_meals_fed
     }
 
+    fn pick_visible_species(&mut self) -> FishSpecies {
+        let mut pool = [FishSpecies::Classic; 7];
+        let mut len = 0usize;
+        for &sp in &FishSpecies::ALL {
+            if self.tank_style.includes_species(sp) {
+                pool[len] = sp;
+                len += 1;
+            }
+        }
+        if len == 0 {
+            FishSpecies::FancyKoi
+        } else {
+            pool[self.rng.range_usize(0, len)]
+        }
+    }
+
+    fn remove_oldest_fish(&mut self) {
+        if self.fishes.is_empty() {
+            return;
+        }
+        self.fishes.remove(0);
+        for p in &mut self.eat_popups {
+            p.follow_fish = match p.follow_fish {
+                Some(0) => None,
+                Some(idx) => Some(idx - 1),
+                None => None,
+            };
+        }
+    }
+
     pub fn spawn_shiny_fish(&mut self) {
-        let vp_idx = self.rng.range_usize(0, self.viewports.len());
-        let vp = self.viewports[vp_idx];
-        let species = FishSpecies::from_index(self.rng.range_usize(0, FishSpecies::ALL.len()));
-        self.spawn_fish_in_viewport(vp, species);
-        if let Some(last) = self.fishes.last_mut() {
+        self.spawn_shiny_fish_near(None);
+    }
+
+    fn spawn_shiny_fish_near(&mut self, anchor: Option<(f32, f32)>) {
+        if self.fishes.len() >= MAX_FISHES {
+            self.remove_oldest_fish();
+        }
+        let vp = if let Some((ax, _)) = anchor {
+            self.viewports
+                .iter()
+                .copied()
+                .find(|v| ax >= v.left && ax <= v.right)
+                .unwrap_or(self.viewports[0])
+        } else {
+            let vp_idx = self.rng.range_usize(0, self.viewports.len());
+            self.viewports[vp_idx]
+        };
+        let species = self.pick_visible_species();
+        self.spawn_fish_in_viewport_z(vp, species, Some(0.90));
+        let fish_idx = self.fishes.len().saturating_sub(1);
+        if let Some(last) = self.fishes.get_mut(fish_idx) {
             last.is_shiny = true;
-            last.z = 0.92; // foreground showcase
-            last.preferred_z = 0.90;
+            last.z = 0.90; // foreground showcase
+            last.preferred_z = 0.88;
+            if let Some((ax, ay)) = anchor {
+                let nx = (ax + self.rng.range_f32(-48.0, 48.0))
+                    .clamp(vp.left + 80.0, (vp.right - 100.0).max(vp.left + 100.0));
+                let ny = (ay + self.rng.range_f32(-32.0, 32.0))
+                    .clamp(vp.top + 56.0, (vp.bottom - 96.0).max(vp.top + 72.0));
+                let dir = if last.facing_right { 1.0 } else { -1.0 };
+                let seg_len = fish_body_length_px(species, last.z) / 7.0;
+                last.x = nx;
+                last.y = ny;
+                last.preferred_y = ny;
+                for k in 0..8 {
+                    last.spine_x[k] = nx - dir * seg_len * (k as f32);
+                    last.spine_y[k] = ny;
+                    last.spine_z[k] = last.z;
+                }
+            }
             let (fx, fy) = (last.x, last.y);
-            self.spawn_eat_popup(fx, fy, &["*shiny!*"]);
+            self.spawn_eat_popup_tracking(fx, fy, &["*shiny!*"], Some(fish_idx));
         }
     }
 
@@ -1102,12 +1166,12 @@ impl Aquarium {
     /// Spawn a new random ASCII fish into a random active monitor of the shared tank.
     pub fn spawn_random_fish(&mut self) {
         if self.fishes.len() >= MAX_FISHES {
-            self.fishes.remove(0);
+            self.remove_oldest_fish();
         }
         let vp_idx = self.rng.range_usize(0, self.viewports.len());
         let vp = self.viewports[vp_idx];
-        let idx = self.rng.range_usize(0, FishSpecies::ALL.len());
-        self.spawn_fish_in_viewport(vp, FishSpecies::from_index(idx));
+        let species = self.pick_visible_species();
+        self.spawn_fish_in_viewport(vp, species);
     }
 
     fn spawn_fish_in_viewport(&mut self, vp: ViewportRect, species: FishSpecies) {
@@ -1290,6 +1354,16 @@ impl Aquarium {
     }
 
     fn spawn_eat_popup(&mut self, x: f32, y: f32, words: &'static [&'static str]) {
+        self.spawn_eat_popup_tracking(x, y, words, None);
+    }
+
+    fn spawn_eat_popup_tracking(
+        &mut self,
+        x: f32,
+        y: f32,
+        words: &'static [&'static str],
+        follow_fish: Option<usize>,
+    ) {
         if words.is_empty() {
             return;
         }
@@ -1298,14 +1372,27 @@ impl Aquarium {
         }
         let word = words[self.rng.range_usize(0, words.len())];
         self.eat_popups.push(EatPopup {
-            x: x + self.rng.range_f32(-10.0, 10.0),
-            y: y - 14.0,
-            vx: self.rng.range_f32(-8.0, 8.0),
+            x: if follow_fish.is_some() {
+                x
+            } else {
+                x + self.rng.range_f32(-10.0, 10.0)
+            },
+            y: y - if follow_fish.is_some() { 24.0 } else { 14.0 },
+            vx: if follow_fish.is_some() {
+                0.0
+            } else {
+                self.rng.range_f32(-8.0, 8.0)
+            },
             vy: self.rng.range_f32(-26.0, -18.0),
             sway_phase: self.rng.range_f32(0.0, TAU),
             text: word,
             age: 0.0,
-            max_age: self.rng.range_f32(1.05, 1.45),
+            max_age: if follow_fish.is_some() {
+                1.6
+            } else {
+                self.rng.range_f32(1.05, 1.45)
+            },
+            follow_fish,
         });
     }
 
@@ -1397,6 +1484,19 @@ impl Aquarium {
         let time = self.time;
         for p in &mut self.eat_popups {
             p.age += dt;
+            if let Some(fish_idx) = p.follow_fish {
+                if let Some(fish) = self.fishes.get(fish_idx) {
+                    let wave_depth_scale = 0.62 + fish.z.clamp(0.0, 1.0) * 0.64;
+                    let bob_y = (time * fish.bob_freq + fish.bob_phase).sin()
+                        * fish.bob_amp
+                        * wave_depth_scale;
+                    p.x = fish.x;
+                    p.y = fish.y + bob_y - 24.0 - p.age * 16.0;
+                    continue;
+                } else {
+                    p.follow_fish = None;
+                }
+            }
             p.x += (p.vx + (time * 3.0 + p.sway_phase).sin() * 7.0) * dt;
             p.y += p.vy * dt;
             p.vy *= (-1.2 * dt).exp();
@@ -1673,7 +1773,7 @@ impl Aquarium {
         let mut new_bubble_count = 0usize;
         let mut new_popups: [(f32, f32, &'static [&'static str]); 8] = [(0.0, 0.0, &[]); 8];
         let mut new_popup_count = 0usize;
-        let mut spawn_shiny_bonus = false;
+        let mut spawn_shiny_anchor: Option<(f32, f32)> = None;
 
         for i in 0..count {
             let (
@@ -1895,7 +1995,7 @@ impl Aquarium {
 
                     let leveled_up = self.fishes[i].meals_eaten == 3;
                     if self.total_meals_fed % 10 == 0 && self.fishes.len() < MAX_FISHES {
-                        spawn_shiny_bonus = true;
+                        spawn_shiny_anchor = Some((food.x, food.y));
                     }
 
                     if new_bubble_count + 2 <= new_bubbles.len() {
@@ -2151,8 +2251,8 @@ impl Aquarium {
         for &(px, py, words) in &new_popups[..new_popup_count] {
             self.spawn_eat_popup(px, py, words);
         }
-        if spawn_shiny_bonus {
-            self.spawn_shiny_fish();
+        if let Some(anchor) = spawn_shiny_anchor {
+            self.spawn_shiny_fish_near(Some(anchor));
         }
     }
 
@@ -2669,6 +2769,15 @@ impl Aquarium {
 
         // Floating eat / growth / shiny popups (`*chomp*`, `*crunch*`, `gulp`, `*grown!*`, `*shiny!*`)
         for popup in &self.eat_popups {
+            if let Some(fish_idx) = popup.follow_fish {
+                if self
+                    .fishes
+                    .get(fish_idx)
+                    .is_none_or(|f| !self.tank_style.includes_species(f.species))
+                {
+                    continue;
+                }
+            }
             if popup.x < vp.left - 80.0
                 || popup.x > vp.right + 80.0
                 || popup.y < vp.top - 40.0
@@ -3617,6 +3726,39 @@ mod tests {
             aq.food_count(),
             1,
             "Fish whose mouth is still 22px away should not eat the pellet early"
+        );
+    }
+
+    #[test]
+    fn shiny_fish_and_popup_stay_visible_and_aligned() {
+        let mut aq = Aquarium::new(1280.0, 720.0, 2026);
+        aq.set_tank_style(TankStyle::ZenMinimal);
+        for _ in 0..8 {
+            aq.spawn_shiny_fish();
+            let last_fish = aq.fishes.last().expect("shiny fish spawned");
+            assert!(
+                TankStyle::ZenMinimal.includes_species(last_fish.species),
+                "Shiny fish spawned in ZenMinimal must be a visible species"
+            );
+        }
+
+        // Advance simulation and verify the latest `*shiny!*` popup tracks its fish smoothly
+        for _ in 0..25 {
+            aq.update(1.0 / 60.0);
+        }
+        let popup = aq
+            .eat_popups
+            .iter()
+            .rev()
+            .find(|p| p.text == "*shiny!*")
+            .expect("*shiny!* popup should exist");
+        let tracked_idx = popup.follow_fish.expect("*shiny!* popup should track its fish");
+        let fish = &aq.fishes[tracked_idx];
+        assert!(
+            (popup.x - fish.x).abs() < 1.5,
+            "*shiny!* popup x={} should stay aligned above tracked fish x={}",
+            popup.x,
+            fish.x
         );
     }
 }
