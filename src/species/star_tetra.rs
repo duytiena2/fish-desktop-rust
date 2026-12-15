@@ -43,12 +43,12 @@ pub const PROFILE: SpeciesProfile = SpeciesProfile {
 
 pub fn sprite(facing_right: bool, frame: usize, eating: bool) -> &'static [&'static str] {
     match (facing_right, frame & 1, eating) {
-        (true, _, true) => &["▸‹(((*o"],
-        (true, 0, false) => &["▸‹(((*▸"],
-        (true, _, false) => &["▷‹(((*▸"],
-        (false, _, true) => &["o*)))›◂"],
-        (false, 0, false) => &["◂*)))›◂"],
-        (false, _, false) => &["◂*)))›◁"],
+        (true, _, true) => &["><(((O>"],
+        (true, 0, false) => &["><(((*>"],
+        (true, _, false) => &[">~(((*>"],
+        (false, _, true) => &["<O)))><"],
+        (false, 0, false) => &["<*)))><"],
+        (false, _, false) => &["<*)))~<"],
     }
 }
 
