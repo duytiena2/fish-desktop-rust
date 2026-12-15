@@ -1,17 +1,16 @@
 //! Native Win32 layered overlay window, GDI monospace glyph renderer, and system tray controller.
 //!
 //! Architecture & Performance Design (<12 MB RAM, <1% CPU):
-//! - Per-Monitor DPI-Aware V2 borderless layered window (`WS_EX_LAYERED | WS_EX_TRANSPARENT |
-//!   WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) spanning the primary monitor work area.
-//! - `GlyphAtlas`: Uses GDI `ExtTextOutW` (`Cascadia Mono` / `Consolas`, `ANTIALIASED_QUALITY`)
-//!   ONCE per unique glyph into a tiny ~25 KB 8-bit alpha coverage atlas.
-//! - `LayeredCanvas`: Single 32-bit premultiplied DIBSection + dirty-rect clearing & alpha-blitting
-//!   + `UpdateLayeredWindowIndirect` (`prcDirty`) so DWM uploads only changed screen regions.
+//! - Multi-Monitor Desktop-level Z-order: Owned by `Progman` and pinned to `HWND_BOTTOM`
+//!   (never `WS_EX_TOPMOST`), spanning all connected monitors by default (or a chosen single
+//!   monitor via tray menu), staying behind all open application windows and surviving `Win + D`.
+//! - Shared `GlyphAtlas`: Uses GDI `ExtTextOutW` (`Cascadia Mono` / `Consolas`, `ANTIALIASED_QUALITY`)
+//!   ONCE per unique glyph into a single ~25 KB 8-bit alpha coverage atlas shared across monitors.
+//! - Per-Monitor `LayeredCanvas`: 32-bit premultiplied DIBSection + dirty-rect clearing &
+//!   alpha-blitting + `UpdateLayeredWindowIndirect` (`prcDirty`) so DWM uploads only changed regions.
 //! - `TrayIcon`: Native `Shell_NotifyIconW` with an embedded procedural 32x32 fish icon (zero external
-//!   asset files) and context menu (Ghost Mode, Feed Fish, Spawn Fish, Switch Theme,
+//!   asset files) and context menu (Ghost Mode, Feed Fish, Spawn Fish, Switch Theme, Display,
 //!   Test Alert, Exit).
-//! - Desktop-level Z-order: Owned by `Progman` and pinned to `HWND_BOTTOM` (never `WS_EX_TOPMOST`),
-//!   so the aquarium always stays behind all open application windows and survives `Win + D`.
 
 #![cfg(windows)]
 
@@ -20,23 +19,23 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM,
     LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    ExtTextOutW, GdiFlush, GetTextFaceW, GetTextMetricsW, SelectObject, SetBkMode, SetTextColor,
-    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, ETO_OPTIONS, FF_MODERN,
-    FIXED_PITCH, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TEXTMETRICW,
-    TRANSPARENT,
+    EnumDisplayMonitors, ExtTextOutW, GdiFlush, GetMonitorInfoW, GetTextFaceW, GetTextMetricsW,
+    SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DIB_RGB_COLORS, ETO_OPTIONS, FF_MODERN, FIXED_PITCH, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
+    HGDIOBJ, HMONITOR, MONITORINFO, OUT_DEFAULT_PRECIS, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -48,17 +47,17 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
+    GetSystemMetrics, GetWindowLongPtrW, IsWindow, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
     UpdateLayeredWindowIndirect, GWLP_USERDATA, GWL_EXSTYLE, HICON, HWND_BOTTOM, ICONINFO,
-    IDC_ARROW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    IDC_ARROW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MONITORINFOF_PRIMARY, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA,
-    UPDATELAYEREDWINDOWINFO, WINDOWPOS, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NULL,
-    WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    UPDATELAYEREDWINDOWINFO, WINDOWPOS, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY,
+    WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::aquarium::{Aquarium, Rgb, Theme};
@@ -75,7 +74,13 @@ const IDM_THEME_MATRIX: usize = 1010;
 const IDM_THEME_AMBER: usize = 1011;
 const IDM_THEME_OCEAN: usize = 1012;
 const IDM_TEST_ALERT: usize = 1021;
+const IDM_DISPLAY_ALL: usize = 1030;
+const IDM_DISPLAY_BASE: usize = 1031;
+const MAX_DISPLAY_MENU_ITEMS: usize = 8;
 const IDM_EXIT: usize = 1099;
+
+const CONTROLLER_CLASS: PCWSTR = w!("AsciiAquariumController");
+const SURFACE_CLASS: PCWSTR = w!("AsciiAquariumSurface");
 
 /// Desired frame interval in milliseconds (~30 FPS default, override via `ASCII_AQUARIUM_FPS=30..60`).
 fn configured_frame_interval_ms() -> u32 {
@@ -104,6 +109,62 @@ impl DirtyRect {
             bottom: self.bottom.max(other.bottom),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MonitorInfo {
+    is_primary: bool,
+    work: RECT,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisplayMode {
+    AllMonitors,
+    Single(usize),
+}
+
+fn enumerate_monitors() -> Vec<MonitorInfo> {
+    let mut monitors: Vec<MonitorInfo> = Vec::with_capacity(4);
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(monitor_enum_proc),
+            LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize),
+        );
+    }
+
+    if monitors.is_empty() {
+        monitors.push(MonitorInfo {
+            is_primary: true,
+            work: query_primary_work_area(),
+        });
+    } else {
+        // Put the primary monitor at index 0, followed by secondary displays left-to-right
+        monitors.sort_by_key(|m| (!m.is_primary, m.work.left, m.work.top));
+    }
+    monitors
+}
+
+unsafe extern "system" fn monitor_enum_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..zeroed()
+    };
+    if GetMonitorInfoW(hmonitor, &mut mi).as_bool() {
+        let work = mi.rcWork;
+        if work.right > work.left && work.bottom > work.top {
+            let is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            list.push(MonitorInfo { is_primary, work });
+        }
+    }
+    BOOL(1)
 }
 
 /// GDI-backed monospace glyph coverage cache (Cascadia Mono -> Consolas).
@@ -328,7 +389,6 @@ struct LayeredCanvas {
     bits: *mut u32,
     pub width: i32,
     pub height: i32,
-    pub atlas: GlyphAtlas,
     prev_rects: Vec<DirtyRect>,
     curr_rects: Vec<DirtyRect>,
     bg_pixel: u32,
@@ -336,7 +396,7 @@ struct LayeredCanvas {
 }
 
 impl LayeredCanvas {
-    fn new(width: i32, height: i32, dpi: u32) -> Result<Self, String> {
+    fn new(width: i32, height: i32, ghost_mode: bool) -> Result<Self, String> {
         let width = width.max(320);
         let height = height.max(240);
         unsafe {
@@ -346,7 +406,6 @@ impl LayeredCanvas {
             }
             let (bitmap, bits) = create_top_down_dib(mem_dc, width, height)?;
             let old_bmp = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
-            let atlas = GlyphAtlas::new(dpi)?;
 
             let mut canvas = Self {
                 mem_dc,
@@ -355,10 +414,9 @@ impl LayeredCanvas {
                 bits,
                 width,
                 height,
-                atlas,
                 prev_rects: Vec::with_capacity(128),
                 curr_rects: Vec::with_capacity(128),
-                bg_pixel: 0x0000_0000,
+                bg_pixel: if ghost_mode { 0x0000_0000 } else { 0x0100_0000 },
                 force_full_update: true,
             };
             canvas.clear_all();
@@ -367,10 +425,6 @@ impl LayeredCanvas {
     }
 
     /// Update invisible hit-test alpha when switching between Ghost Mode and Feeding Mode.
-    ///
-    /// Note: Windows `UpdateLayeredWindow` (`ULW_ALPHA`) passes mouse clicks through pixels
-    /// with `alpha == 0` even when `WS_EX_TRANSPARENT` is removed. Filling `alpha = 1` (0.39%
-    /// opacity, visually invisible) lets the overlay receive `WM_LBUTTONDOWN` anywhere on screen.
     fn set_ghost_mode(&mut self, ghost_mode: bool) {
         let new_bg = if ghost_mode { 0x0000_0000 } else { 0x0100_0000 };
         if self.bg_pixel != new_bg {
@@ -394,13 +448,14 @@ impl LayeredCanvas {
         hwnd: HWND,
         win_origin: POINT,
         aquarium: &Aquarium,
+        atlas: &mut GlyphAtlas,
         ghost_mode: bool,
     ) {
         let w = self.width;
         let h = self.height;
         let bg = self.bg_pixel;
-        let cw = self.atlas.cell_w;
-        let ch = self.atlas.cell_h;
+        let cw = atlas.cell_w;
+        let ch = atlas.cell_h;
         let len = (w as usize) * (h as usize);
 
         let mut union_dirty: Option<DirtyRect> = None;
@@ -431,10 +486,9 @@ impl LayeredCanvas {
             }
         }
 
-        // 2. Blit every visible ASCII text line from the pre-baked GDI glyph atlas
+        // 2. Blit every visible ASCII text line from the shared GDI glyph atlas
         self.curr_rects.clear();
         let bits_ptr = self.bits;
-        let atlas = &mut self.atlas;
         let curr_rects = &mut self.curr_rects;
         let min_alpha = if ghost_mode { 0u8 } else { 1u8 };
 
@@ -472,7 +526,6 @@ impl LayeredCanvas {
                 }
 
                 let mask = atlas.glyph_mask(glyph_ch);
-                // 1px soft dark drop shadow for sharp legibility over light wallpapers
                 blit_mask_premul(
                     pixels,
                     w,
@@ -486,7 +539,6 @@ impl LayeredCanvas {
                     shadow_alpha,
                     min_alpha,
                 );
-                // Crisp foreground monospace glyph
                 blit_mask_premul(pixels, w, h, gx, y, cw, ch, mask, rgb, alpha, min_alpha);
             }
         });
@@ -671,7 +723,7 @@ impl TrayIcon {
         let tip = if ghost_mode {
             "ASCII Aquarium (Ghost Mode: ON)"
         } else {
-            "ASCII Aquarium (Feeding Mode - Click to Feed)"
+            "ASCII Aquarium (Feeding Mode - Click Desktop)"
         };
         let mut tip_buf = [0u16; 128];
         for (slot, unit) in tip_buf.iter_mut().zip(tip.encode_utf16()) {
@@ -711,7 +763,6 @@ impl Drop for TrayIcon {
 
 /// Build a crisp 32x32 RGBA pixel-art cyan fish tray icon via DIBSection + proper 1bpp AND mask.
 fn create_procedural_fish_icon() -> HICON {
-    // 16x16 pattern scaled 2x -> 32x32 so tray icon stays crisp on high-DPI Windows displays
     const PATTERN: [&str; 16] = [
         "................",
         "................",
@@ -747,10 +798,10 @@ fn create_procedural_fish_icon() -> HICON {
         for (py, row) in PATTERN.iter().enumerate() {
             for (px, ch) in row.chars().enumerate() {
                 let color = match ch {
-                    '#' => 0xFF00_E5FF, // bright ocean cyan
-                    '~' => 0xFF1D_E9B6, // aqua-emerald fins
-                    'o' => 0xFF0A_192F, // dark pupil
-                    _ => 0x0000_0000,   // transparent
+                    '#' => 0xFF00_E5FF,
+                    '~' => 0xFF1D_E9B6,
+                    'o' => 0xFF0A_192F,
+                    _ => 0x0000_0000,
                 };
                 let opaque = color != 0;
                 for dy in 0..2 {
@@ -784,21 +835,89 @@ fn create_procedural_fish_icon() -> HICON {
     }
 }
 
-/// Owns all live application state stored in `GWLP_USERDATA`.
-struct AppState {
+/// One desktop-level layered aquarium surface per active monitor.
+struct OverlaySurface {
     hwnd: HWND,
-    work_origin: POINT,
-    aquarium: Aquarium,
+    work: RECT,
     canvas: LayeredCanvas,
-    ipc: IpcServer,
-    tray: TrayIcon,
-    ghost_mode: bool,
-    last_tick: Instant,
-    taskbar_created_msg: u32,
+    aquarium: Aquarium,
 }
 
-impl AppState {
-    fn pin_to_desktop_bottom(&self) {
+impl OverlaySurface {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        hinstance: HINSTANCE,
+        desktop_owner: Option<HWND>,
+        work: RECT,
+        theme: Theme,
+        seed: u64,
+        ghost_mode: bool,
+        state_ptr: *mut AppState,
+    ) -> Result<Self, String> {
+        let width = (work.right - work.left).max(320);
+        let height = (work.bottom - work.top).max(240);
+
+        let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        if ghost_mode {
+            ex_style |= WS_EX_TRANSPARENT;
+        }
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                ex_style,
+                SURFACE_CLASS,
+                w!("ASCII Aquarium"),
+                WS_POPUP | WS_VISIBLE,
+                work.left,
+                work.top,
+                width,
+                height,
+                desktop_owner,
+                None,
+                Some(hinstance),
+                None,
+            )
+            .map_err(|e| format!("CreateWindowExW surface failed: {e}"))?;
+
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_BOTTOM),
+                work.left,
+                work.top,
+                width,
+                height,
+                SWP_NOACTIVATE,
+            );
+
+            let canvas = LayeredCanvas::new(width, height, ghost_mode)?;
+            let mut aquarium = Aquarium::new(width as f32, height as f32, seed);
+            aquarium.set_theme(theme);
+
+            Ok(Self {
+                hwnd,
+                work,
+                canvas,
+                aquarium,
+            })
+        }
+    }
+
+    fn origin(&self) -> POINT {
+        POINT {
+            x: self.work.left,
+            y: self.work.top,
+        }
+    }
+
+    fn contains_screen_point(&self, pt: POINT) -> bool {
+        pt.x >= self.work.left
+            && pt.x < self.work.right
+            && pt.y >= self.work.top
+            && pt.y < self.work.bottom
+    }
+
+    fn pin_to_bottom(&self) {
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -811,35 +930,126 @@ impl AppState {
             );
         }
     }
+}
+
+impl Drop for OverlaySurface {
+    fn drop(&mut self) {
+        unsafe {
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+/// Owns all live application state stored in `GWLP_USERDATA` of the hidden controller window.
+struct AppState {
+    controller_hwnd: HWND,
+    hinstance: HINSTANCE,
+    desktop_owner: Option<HWND>,
+    monitors: Vec<MonitorInfo>,
+    display_mode: DisplayMode,
+    surfaces: Vec<OverlaySurface>,
+    atlas: GlyphAtlas,
+    theme: Theme,
+    ipc: IpcServer,
+    tray: TrayIcon,
+    ghost_mode: bool,
+    base_seed: u64,
+    last_tick: Instant,
+    taskbar_created_msg: u32,
+}
+
+impl AppState {
+    fn rebuild_surfaces(&mut self, initial_alert: Option<&str>, self_ptr: *mut AppState) {
+        self.surfaces.clear();
+        self.monitors = enumerate_monitors();
+
+        let selected_indices: Vec<usize> = match self.display_mode {
+            DisplayMode::AllMonitors => (0..self.monitors.len()).collect(),
+            DisplayMode::Single(idx) => {
+                if idx < self.monitors.len() {
+                    vec![idx]
+                } else {
+                    self.display_mode = DisplayMode::AllMonitors;
+                    (0..self.monitors.len()).collect()
+                }
+            }
+        };
+
+        for (i, mon_idx) in selected_indices.into_iter().enumerate() {
+            let mon = self.monitors[mon_idx];
+            let seed = self
+                .base_seed
+                .wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            if let Ok(mut surface) = OverlaySurface::new(
+                self.hinstance,
+                self.desktop_owner,
+                mon.work,
+                self.theme,
+                seed,
+                self.ghost_mode,
+                self_ptr,
+            ) {
+                if let Some(alert) = initial_alert {
+                    surface.aquarium.push_alert(alert);
+                }
+                surface.canvas.render_and_present(
+                    surface.hwnd,
+                    surface.origin(),
+                    &surface.aquarium,
+                    &mut self.atlas,
+                    self.ghost_mode,
+                );
+                self.surfaces.push(surface);
+            }
+        }
+    }
 
     fn set_ghost_mode(&mut self, enabled: bool) {
         if self.ghost_mode == enabled {
             return;
         }
         self.ghost_mode = enabled;
-        unsafe {
-            let mut ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
-            if enabled {
-                ex |= WS_EX_TRANSPARENT.0;
-            } else {
-                ex &= !WS_EX_TRANSPARENT.0;
+        for surface in &mut self.surfaces {
+            unsafe {
+                let mut ex = GetWindowLongPtrW(surface.hwnd, GWL_EXSTYLE) as u32;
+                if enabled {
+                    ex |= WS_EX_TRANSPARENT.0;
+                } else {
+                    ex &= !WS_EX_TRANSPARENT.0;
+                }
+                ex |= WS_EX_NOACTIVATE.0;
+                SetWindowLongPtrW(surface.hwnd, GWL_EXSTYLE, ex as isize);
+                let _ = SetWindowPos(
+                    surface.hwnd,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                );
             }
-            // Keep WS_EX_NOACTIVATE always set so feeding clicks never steal focus or raise over apps
-            ex |= WS_EX_NOACTIVATE.0;
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_BOTTOM),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE,
-            );
+            surface.canvas.set_ghost_mode(enabled);
         }
-        self.canvas.set_ghost_mode(enabled);
         self.tray.update_tooltip(enabled);
-        self.render_now();
+        self.render_all();
+    }
+
+    fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        for surface in &mut self.surfaces {
+            surface.aquarium.set_theme(theme);
+            surface.canvas.force_full_update = true;
+        }
+    }
+
+    fn push_alert_all(&mut self, msg: &str) {
+        for surface in &mut self.surfaces {
+            surface.aquarium.push_alert(msg);
+        }
     }
 
     fn show_tray_menu(&self) {
@@ -868,11 +1078,10 @@ impl AppState {
             let _ = AppendMenuW(menu, MF_STRING, IDM_SPAWN_FISH, w!("Spawn Fish"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-            // Cascading theme submenu
+            // Theme submenu
             if let Ok(theme_menu) = CreatePopupMenu() {
-                let cur = self.aquarium.theme();
                 let flag = |t: Theme| {
-                    if cur == t {
+                    if self.theme == t {
                         MF_STRING | MF_CHECKED
                     } else {
                         MF_STRING | MF_UNCHECKED
@@ -904,6 +1113,51 @@ impl AppState {
                 );
             }
 
+            // Display submenu (All Monitors / Monitor 1 / Monitor 2 ...)
+            if let Ok(display_menu) = CreatePopupMenu() {
+                let all_flag = if self.display_mode == DisplayMode::AllMonitors {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
+                let _ = AppendMenuW(
+                    display_menu,
+                    all_flag,
+                    IDM_DISPLAY_ALL,
+                    w!("All Monitors"),
+                );
+                let _ = AppendMenuW(display_menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+                for (idx, mon) in self.monitors.iter().take(MAX_DISPLAY_MENU_ITEMS).enumerate() {
+                    let w_px = mon.work.right - mon.work.left;
+                    let h_px = mon.work.bottom - mon.work.top;
+                    let label = if mon.is_primary {
+                        format!("Monitor {} (Primary {}x{})", idx + 1, w_px, h_px)
+                    } else {
+                        format!("Monitor {} (Secondary {}x{})", idx + 1, w_px, h_px)
+                    };
+                    let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                    let flag = if self.display_mode == DisplayMode::Single(idx) {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING | MF_UNCHECKED
+                    };
+                    let _ = AppendMenuW(
+                        display_menu,
+                        flag,
+                        IDM_DISPLAY_BASE + idx,
+                        PCWSTR(wide.as_ptr()),
+                    );
+                }
+
+                let _ = AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    display_menu.0 as usize,
+                    w!("Display"),
+                );
+            }
+
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(
                 menu,
@@ -916,74 +1170,54 @@ impl AppState {
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(self.controller_hwnd);
             let _ = TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN,
                 pt.x,
                 pt.y,
                 Some(0),
-                self.hwnd,
+                self.controller_hwnd,
                 None,
             );
-            // Required Win32 idiom so clicking outside cleanly dismisses the tray popup menu
-            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(self.controller_hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
-            self.pin_to_desktop_bottom();
+
+            for surface in &self.surfaces {
+                surface.pin_to_bottom();
+            }
         }
     }
 
-    fn handle_command(&mut self, cmd_id: usize) {
+    fn handle_command(&mut self, cmd_id: usize, self_ptr: *mut AppState) {
         match cmd_id {
             IDM_TOGGLE_GHOST => self.set_ghost_mode(!self.ghost_mode),
-            IDM_FEED_FISH => self.aquarium.drop_food_from_top(),
-            IDM_SPAWN_FISH => self.aquarium.spawn_random_fish(),
-            IDM_THEME_MATRIX => {
-                self.aquarium.set_theme(Theme::MatrixGreen);
-                self.canvas.force_full_update = true;
+            IDM_FEED_FISH => {
+                for surface in &mut self.surfaces {
+                    surface.aquarium.drop_food_from_top();
+                }
             }
-            IDM_THEME_AMBER => {
-                self.aquarium.set_theme(Theme::AmberTerminal);
-                self.canvas.force_full_update = true;
+            IDM_SPAWN_FISH => {
+                for surface in &mut self.surfaces {
+                    surface.aquarium.spawn_random_fish();
+                }
             }
-            IDM_THEME_OCEAN => {
-                self.aquarium.set_theme(Theme::OceanCyan);
-                self.canvas.force_full_update = true;
+            IDM_THEME_MATRIX => self.set_theme(Theme::MatrixGreen),
+            IDM_THEME_AMBER => self.set_theme(Theme::AmberTerminal),
+            IDM_THEME_OCEAN => self.set_theme(Theme::OceanCyan),
+            IDM_TEST_ALERT => self.push_alert_all("cargo build done"),
+            IDM_DISPLAY_ALL => {
+                self.display_mode = DisplayMode::AllMonitors;
+                self.rebuild_surfaces(None, self_ptr);
             }
-            IDM_TEST_ALERT => self.aquarium.push_alert("cargo build done"),
+            id if (IDM_DISPLAY_BASE..IDM_DISPLAY_BASE + MAX_DISPLAY_MENU_ITEMS).contains(&id) => {
+                self.display_mode = DisplayMode::Single(id - IDM_DISPLAY_BASE);
+                self.rebuild_surfaces(None, self_ptr);
+            }
             IDM_EXIT => unsafe {
-                let _ = DestroyWindow(self.hwnd);
+                let _ = DestroyWindow(self.controller_hwnd);
             },
             _ => {}
-        }
-    }
-
-    fn handle_display_change(&mut self) {
-        let work = query_primary_work_area();
-        let w = (work.right - work.left).max(320);
-        let h = (work.bottom - work.top).max(240);
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
-
-        if let Ok(mut new_canvas) = LayeredCanvas::new(w, h, dpi) {
-            new_canvas.set_ghost_mode(self.ghost_mode);
-            self.canvas = new_canvas;
-            self.work_origin = POINT {
-                x: work.left,
-                y: work.top,
-            };
-            self.aquarium.resize(w as f32, h as f32);
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_BOTTOM),
-                    work.left,
-                    work.top,
-                    w,
-                    h,
-                    SWP_NOACTIVATE,
-                );
-            }
-            self.render_now();
         }
     }
 
@@ -992,16 +1226,45 @@ impl AppState {
         let dt = now.duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
 
-        // Drain any incoming Named Pipe / UDP alert messages
-        self.ipc.drain_alerts(|msg| self.aquarium.push_alert(msg));
+        let mut pending = Vec::new();
+        self.ipc.drain_alerts(|msg| pending.push(msg));
+        for msg in pending {
+            self.push_alert_all(&msg);
+        }
 
-        self.aquarium.update(dt);
-        self.render_now();
+        for surface in &mut self.surfaces {
+            surface.aquarium.update(dt);
+        }
+        self.render_all();
     }
 
-    fn render_now(&mut self) {
-        self.canvas
-            .render_and_present(self.hwnd, self.work_origin, &self.aquarium, self.ghost_mode);
+    fn render_all(&mut self) {
+        for surface in &mut self.surfaces {
+            surface.canvas.render_and_present(
+                surface.hwnd,
+                surface.origin(),
+                &surface.aquarium,
+                &mut self.atlas,
+                self.ghost_mode,
+            );
+        }
+    }
+
+    fn feed_at_cursor(&mut self, count: usize) {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            for surface in &mut self.surfaces {
+                if surface.contains_screen_point(pt) {
+                    let local_x = (pt.x - surface.work.left) as f32;
+                    let local_y = (pt.y - surface.work.top) as f32;
+                    surface.aquarium.drop_food_at(local_x, local_y, count);
+                    return;
+                }
+            }
+        }
+        if let Some(first) = self.surfaces.first_mut() {
+            first.aquarium.drop_food_from_top();
+        }
     }
 }
 
@@ -1029,10 +1292,9 @@ fn query_primary_work_area() -> RECT {
     }
 }
 
-/// Entry point for the Win32 overlay window & event loop.
+/// Entry point for the Win32 multi-monitor overlay window & event loop.
 pub fn run_overlay(initial_theme: Theme, initial_alert: Option<String>) -> Result<(), String> {
     unsafe {
-        // Prevent duplicate overlay instances competing for the same Named Pipe & tray slot
         let mutex_handle: HANDLE =
             CreateMutexW(None, false, w!("Local\\AsciiAquariumDesktopOverlayMutex"))
                 .unwrap_or_default();
@@ -1041,113 +1303,104 @@ pub fn run_overlay(initial_theme: Theme, initial_alert: Option<String>) -> Resul
             return Ok(());
         }
 
-        // Enable Per-Monitor DPI Awareness V2 for native 1:1 razor-sharp monospace pixels
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let hinstance: HINSTANCE = GetModuleHandleW(None)
             .map_err(|e| format!("GetModuleHandleW failed: {e}"))?
             .into();
 
-        let class_name = w!("AsciiAquariumLayeredOverlay");
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        let wc = WNDCLASSEXW {
+
+        let ctrl_wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wnd_proc),
+            lpfnWndProc: Some(controller_wnd_proc),
             hInstance: hinstance,
-            hCursor: cursor,
-            lpszClassName: class_name,
+            lpszClassName: CONTROLLER_CLASS,
             ..zeroed()
         };
-        if RegisterClassExW(&wc) == 0 {
+        if RegisterClassExW(&ctrl_wc) == 0 {
             if !mutex_handle.is_invalid() {
                 let _ = CloseHandle(mutex_handle);
             }
-            return Err("RegisterClassExW failed".into());
+            return Err("RegisterClassExW (controller) failed".into());
         }
 
-        let work = query_primary_work_area();
-        let width = (work.right - work.left).max(320);
-        let height = (work.bottom - work.top).max(240);
+        let surf_wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(surface_wnd_proc),
+            hInstance: hinstance,
+            hCursor: cursor,
+            lpszClassName: SURFACE_CLASS,
+            ..zeroed()
+        };
+        if RegisterClassExW(&surf_wc) == 0 {
+            if !mutex_handle.is_invalid() {
+                let _ = CloseHandle(mutex_handle);
+            }
+            return Err("RegisterClassExW (surface) failed".into());
+        }
 
-        // Desktop-level only (never topmost): owned by Progman so it stays above the desktop
-        // wallpaper, survives Win+D (Show Desktop), and remains behind all open windows.
-        let desktop_owner = FindWindowW(w!("Progman"), PCWSTR::null()).ok();
-        let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-
-        let hwnd = CreateWindowExW(
-            ex_style,
-            class_name,
-            w!("ASCII Aquarium"),
-            WS_POPUP | WS_VISIBLE,
-            work.left,
-            work.top,
-            width,
-            height,
-            desktop_owner,
+        // Hidden non-topmost tool window that owns the tray icon, timer, and multi-monitor surfaces
+        let controller_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            CONTROLLER_CLASS,
+            w!("ASCII Aquarium Controller"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
             None,
             Some(hinstance),
             None,
         )
-        .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+        .map_err(|e| format!("CreateWindowExW (controller) failed: {e}"))?;
 
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_BOTTOM),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-
-        let dpi = GetDpiForWindow(hwnd);
-        let canvas = LayeredCanvas::new(width, height, dpi)?;
-
-        let seed = SystemTime::now()
+        let dpi = GetDpiForSystem();
+        let atlas = GlyphAtlas::new(dpi)?;
+        let desktop_owner = FindWindowW(w!("Progman"), PCWSTR::null()).ok();
+        let base_seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0xCAFE_BABE_1234_5678);
-        let mut aquarium = Aquarium::new(width as f32, height as f32, seed);
-        aquarium.set_theme(initial_theme);
-        if let Some(msg) = initial_alert {
-            aquarium.push_alert(msg);
-        }
 
         let ipc = IpcServer::start();
-        let tray = TrayIcon::new(hwnd);
+        let tray = TrayIcon::new(controller_hwnd);
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
 
-        let mut state = Box::new(AppState {
-            hwnd,
-            work_origin: POINT {
-                x: work.left,
-                y: work.top,
-            },
-            aquarium,
-            canvas,
+        let state = Box::new(AppState {
+            controller_hwnd,
+            hinstance,
+            desktop_owner,
+            monitors: Vec::new(),
+            display_mode: DisplayMode::AllMonitors,
+            surfaces: Vec::with_capacity(4),
+            atlas,
+            theme: initial_theme,
             ipc,
             tray,
             ghost_mode: true,
+            base_seed,
             last_tick: Instant::now(),
             taskbar_created_msg,
         });
 
-        // Perform initial full layered draw before entering the timer loop
-        state.render_now();
-
         let state_ptr = Box::into_raw(state);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        SetWindowLongPtrW(controller_hwnd, GWLP_USERDATA, state_ptr as isize);
 
-        // Global shortcut Ctrl+Alt+F feeds fish at cursor even while Ghost Mode is active
+        // Spawn one desktop-level aquarium surface per connected monitor
+        (*state_ptr).rebuild_surfaces(initial_alert.as_deref(), state_ptr);
+
         let _ = RegisterHotKey(
-            Some(hwnd),
+            Some(controller_hwnd),
             HOTKEY_FEED_ID,
             MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             b'F' as u32,
         );
 
         let interval_ms = configured_frame_interval_ms();
-        let _ = SetTimer(Some(hwnd), TIMER_FRAME_ID, interval_ms, None);
+        let _ = SetTimer(Some(controller_hwnd), TIMER_FRAME_ID, interval_ms, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1162,7 +1415,7 @@ pub fn run_overlay(initial_theme: Theme, initial_alert: Option<String>) -> Resul
     }
 }
 
-unsafe extern "system" fn wnd_proc(
+unsafe extern "system" fn controller_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -1175,7 +1428,6 @@ unsafe extern "system" fn wnd_proc(
     let state = &mut *ptr;
 
     if msg == state.taskbar_created_msg && state.taskbar_created_msg != 0 {
-        // Explorer restarted: seamlessly restore the system tray icon
         state.tray.register(state.ghost_mode);
         return LRESULT(0);
     }
@@ -1196,54 +1448,65 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_COMMAND => {
             let cmd_id = wparam.0 & 0xFFFF;
-            state.handle_command(cmd_id);
+            state.handle_command(cmd_id, ptr);
             LRESULT(0)
         }
         WM_HOTKEY if wparam.0 as i32 == HOTKEY_FEED_ID => {
-            let mut pt = POINT::default();
-            if GetCursorPos(&mut pt).is_ok() {
-                let local_x = (pt.x - state.work_origin.x) as f32;
-                let local_y = (pt.y - state.work_origin.y) as f32;
-                state.aquarium.drop_food_at(local_x, local_y, 4);
-            } else {
-                state.aquarium.drop_food_from_top();
-            }
+            state.feed_at_cursor(4);
             LRESULT(0)
         }
+        WM_DISPLAYCHANGE => {
+            state.rebuild_surfaces(None, ptr);
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            let _ = KillTimer(Some(hwnd), TIMER_FRAME_ID);
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_FEED_ID);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            state.surfaces.clear();
+            drop(Box::from_raw(ptr));
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn surface_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state = &mut *ptr;
+
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN => {
             if !state.ghost_mode {
-                let x = (lparam.0 as i16) as f32;
-                let y = ((lparam.0 >> 16) as i16) as f32;
-                state.aquarium.drop_food_at(x, y, 3);
+                state.feed_at_cursor(3);
             }
             LRESULT(0)
         }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_RBUTTONUP => {
             if !state.ghost_mode {
-                // Quick-exit Feeding Mode back to Ghost Mode on right-click
                 state.set_ghost_mode(true);
             }
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE => {
-            state.handle_display_change();
-            LRESULT(0)
-        }
         WM_WINDOWPOSCHANGING => {
-            // Always keep the aquarium behind every normal application window
             if lparam.0 != 0 {
                 let wp = &mut *(lparam.0 as *mut WINDOWPOS);
                 wp.hwndInsertAfter = HWND_BOTTOM;
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_NCDESTROY => {
-            let _ = KillTimer(Some(hwnd), TIMER_FRAME_ID);
-            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_FEED_ID);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
-            PostQuitMessage(0);
+        WM_CLOSE => {
+            let _ = DestroyWindow(state.controller_hwnd);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

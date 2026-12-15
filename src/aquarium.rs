@@ -495,25 +495,6 @@ impl Aquarium {
         }
     }
 
-    pub fn resize(&mut self, width: f32, height: f32) {
-        self.width = width.max(320.0);
-        self.height = height.max(240.0);
-        for fish in &mut self.fishes {
-            fish.x = fish.x.clamp(40.0, self.width - 80.0);
-            fish.y = fish.y.clamp(40.0, self.height - 90.0);
-            fish.preferred_y = fish.preferred_y.clamp(50.0, self.height - 100.0);
-        }
-        for jelly in &mut self.jellyfishes {
-            jelly.x = jelly.x.clamp(40.0, self.width - 80.0);
-            jelly.y = jelly.y.clamp(40.0, self.height - 140.0);
-        }
-        self.rebuild_seaweeds();
-    }
-
-    pub fn theme(&self) -> Theme {
-        self.theme
-    }
-
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
     }
