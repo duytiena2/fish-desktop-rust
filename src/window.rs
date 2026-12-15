@@ -17,6 +17,7 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, BOOL, PCWSTR};
@@ -45,16 +46,18 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, IsWindow, KillTimer, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
-    UpdateLayeredWindowIndirect, GWLP_USERDATA, GWL_EXSTYLE, HICON, HWND_BOTTOM, ICONINFO,
-    IDC_ARROW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MONITORINFOF_PRIMARY, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA,
-    UPDATELAYEREDWINDOWINFO, WINDOWPOS, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetClassNameW, GetCursorPos, GetMessageW, GetParent, GetSystemMetrics, GetWindowLongPtrW,
+    IsWindow, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
+    UnhookWindowsHookEx, UpdateLayeredWindowIndirect, WindowFromPoint, GWLP_USERDATA, GWL_EXSTYLE,
+    HHOOK, HICON, HWND_BOTTOM, ICONINFO, IDC_ARROW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN,
+    SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA,
+    UPDATELAYEREDWINDOWINFO, WH_MOUSE_LL, WINDOWPOS, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
     WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY,
     WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
@@ -66,10 +69,13 @@ use crate::ipc::IpcServer;
 const TIMER_FRAME_ID: usize = 1;
 const HOTKEY_FEED_ID: i32 = 1;
 const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_DESKTOP_CLICK_FEED: u32 = WM_APP + 2;
 
 const IDM_TOGGLE_GHOST: usize = 1001;
 const IDM_FEED_FISH: usize = 1002;
 const IDM_SPAWN_FISH: usize = 1003;
+const IDM_TOGGLE_CLICK_FEED: usize = 1004;
+const IDM_TOGGLE_PREDATOR: usize = 1005;
 const IDM_THEME_MATRIX: usize = 1010;
 const IDM_THEME_AMBER: usize = 1011;
 const IDM_THEME_OCEAN: usize = 1012;
@@ -81,6 +87,9 @@ const IDM_EXIT: usize = 1099;
 
 const CONTROLLER_CLASS: PCWSTR = w!("AsciiAquariumController");
 const SURFACE_CLASS: PCWSTR = w!("AsciiAquariumSurface");
+
+static MOUSE_HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static MOUSE_HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Desired frame interval in milliseconds (~30 FPS default, override via `ASCII_AQUARIUM_FPS=30..60`).
 fn configured_frame_interval_ms() -> u32 {
@@ -956,6 +965,8 @@ struct AppState {
     ipc: IpcServer,
     tray: TrayIcon,
     ghost_mode: bool,
+    click_desktop_to_feed: bool,
+    predator_enabled: bool,
     base_seed: u64,
     last_tick: Instant,
     taskbar_created_msg: u32,
@@ -992,6 +1003,7 @@ impl AppState {
                 self.ghost_mode,
                 self_ptr,
             ) {
+                surface.aquarium.set_predator_enabled(self.predator_enabled);
                 if let Some(alert) = initial_alert {
                     surface.aquarium.push_alert(alert);
                 }
@@ -1062,12 +1074,34 @@ impl AppState {
             } else {
                 MF_STRING | MF_UNCHECKED
             };
+            let click_feed_flags = if self.click_desktop_to_feed {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
+            };
+            let predator_flags = if self.predator_enabled {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
+            };
 
             let _ = AppendMenuW(
                 menu,
                 ghost_flags,
                 IDM_TOGGLE_GHOST,
                 w!("Toggle Click-Through (Ghost Mode)"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                click_feed_flags,
+                IDM_TOGGLE_CLICK_FEED,
+                w!("Click Desktop to Feed"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                predator_flags,
+                IDM_TOGGLE_PREDATOR,
+                w!("Predator Shark"),
             );
             let _ = AppendMenuW(
                 menu,
@@ -1192,6 +1226,13 @@ impl AppState {
     fn handle_command(&mut self, cmd_id: usize, self_ptr: *mut AppState) {
         match cmd_id {
             IDM_TOGGLE_GHOST => self.set_ghost_mode(!self.ghost_mode),
+            IDM_TOGGLE_CLICK_FEED => self.click_desktop_to_feed = !self.click_desktop_to_feed,
+            IDM_TOGGLE_PREDATOR => {
+                self.predator_enabled = !self.predator_enabled;
+                for surface in &mut self.surfaces {
+                    surface.aquarium.set_predator_enabled(self.predator_enabled);
+                }
+            }
             IDM_FEED_FISH => {
                 for surface in &mut self.surfaces {
                     surface.aquarium.drop_food_from_top();
@@ -1250,22 +1291,90 @@ impl AppState {
         }
     }
 
-    fn feed_at_cursor(&mut self, count: usize) {
-        let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-            for surface in &mut self.surfaces {
-                if surface.contains_screen_point(pt) {
-                    let local_x = (pt.x - surface.work.left) as f32;
-                    let local_y = (pt.y - surface.work.top) as f32;
-                    surface.aquarium.drop_food_at(local_x, local_y, count);
-                    return;
-                }
+    fn feed_at_screen_point(&mut self, pt: POINT, count: usize) {
+        for surface in &mut self.surfaces {
+            if surface.contains_screen_point(pt) {
+                let local_x = (pt.x - surface.work.left) as f32;
+                let local_y = (pt.y - surface.work.top) as f32;
+                surface.aquarium.drop_food_at(local_x, local_y, count);
+                return;
             }
         }
         if let Some(first) = self.surfaces.first_mut() {
             first.aquarium.drop_food_from_top();
         }
     }
+
+    fn feed_at_cursor(&mut self, count: usize) {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            self.feed_at_screen_point(pt, count);
+        } else if let Some(first) = self.surfaces.first_mut() {
+            first.aquarium.drop_food_from_top();
+        }
+    }
+}
+
+fn read_window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..len.min(buf.len())])
+}
+
+/// Returns `true` strictly when `pt` lands on the Windows Desktop background (never on apps/taskbar).
+unsafe fn is_desktop_background_point(pt: POINT) -> bool {
+    let hwnd = WindowFromPoint(pt);
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let cls = read_window_class(hwnd);
+    if cls == "Progman" || cls == "WorkerW" || cls == "SHELLDLL_DefView" {
+        return true;
+    }
+    if cls == "SysListView32" {
+        if let Ok(parent) = GetParent(hwnd) {
+            return read_window_class(parent) == "SHELLDLL_DefView";
+        }
+    }
+    false
+}
+
+unsafe fn install_desktop_click_hook(controller_hwnd: HWND) {
+    MOUSE_HOOK_TARGET_HWND.store(controller_hwnd.0 as isize, Ordering::Relaxed);
+    if let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0) {
+        MOUSE_HOOK_HANDLE.store(hook.0 as isize, Ordering::Relaxed);
+    }
+}
+
+unsafe fn uninstall_desktop_click_hook() {
+    MOUSE_HOOK_TARGET_HWND.store(0, Ordering::Relaxed);
+    let raw = MOUSE_HOOK_HANDLE.swap(0, Ordering::Relaxed);
+    if raw != 0 {
+        let _ = UnhookWindowsHookEx(HHOOK(raw as *mut c_void));
+    }
+}
+
+unsafe extern "system" fn low_level_mouse_proc(
+    n_code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if n_code >= 0 && wparam.0 as u32 == WM_LBUTTONDOWN && lparam.0 != 0 {
+        let target_raw = MOUSE_HOOK_TARGET_HWND.load(Ordering::Relaxed);
+        if target_raw != 0 {
+            let pt = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
+            if is_desktop_background_point(pt) {
+                let target = HWND(target_raw as *mut c_void);
+                let _ = PostMessageW(
+                    Some(target),
+                    WM_DESKTOP_CLICK_FEED,
+                    WPARAM(pt.x as isize as usize),
+                    LPARAM(pt.y as isize),
+                );
+            }
+        }
+    }
+    CallNextHookEx(None, n_code, wparam, lparam)
 }
 
 fn query_primary_work_area() -> RECT {
@@ -1381,6 +1490,8 @@ pub fn run_overlay(initial_theme: Theme, initial_alert: Option<String>) -> Resul
             ipc,
             tray,
             ghost_mode: true,
+            click_desktop_to_feed: true,
+            predator_enabled: true,
             base_seed,
             last_tick: Instant::now(),
             taskbar_created_msg,
@@ -1391,6 +1502,9 @@ pub fn run_overlay(initial_theme: Theme, initial_alert: Option<String>) -> Resul
 
         // Spawn one desktop-level aquarium surface per connected monitor
         (*state_ptr).rebuild_surfaces(initial_alert.as_deref(), state_ptr);
+
+        // Install lightweight desktop-click hook so left-clicking empty desktop drops food directly
+        install_desktop_click_hook(controller_hwnd);
 
         let _ = RegisterHotKey(
             Some(controller_hwnd),
@@ -1455,11 +1569,22 @@ unsafe extern "system" fn controller_wnd_proc(
             state.feed_at_cursor(4);
             LRESULT(0)
         }
+        WM_DESKTOP_CLICK_FEED => {
+            if state.click_desktop_to_feed && state.ghost_mode {
+                let pt = POINT {
+                    x: wparam.0 as isize as i32,
+                    y: lparam.0 as i32,
+                };
+                state.feed_at_screen_point(pt, 3);
+            }
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE => {
             state.rebuild_surfaces(None, ptr);
             LRESULT(0)
         }
         WM_NCDESTROY => {
+            uninstall_desktop_click_hook();
             let _ = KillTimer(Some(hwnd), TIMER_FRAME_ID);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_FEED_ID);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

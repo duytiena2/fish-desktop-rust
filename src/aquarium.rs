@@ -32,6 +32,8 @@ pub struct ThemePalette {
     pub seaweed_tip: Rgb,
     pub bubble: Rgb,
     pub food: Rgb,
+    pub predator: Rgb,
+    pub predator_lunge: Rgb,
     pub whale: Rgb,
     pub whale_wave: Rgb,
     pub banner: Rgb,
@@ -53,6 +55,8 @@ impl Theme {
                 seaweed_tip: (64, 232, 118),
                 bubble: (176, 255, 208),
                 food: (212, 255, 102),
+                predator: (182, 255, 198),
+                predator_lunge: (230, 255, 140),
                 whale: (128, 255, 178),
                 whale_wave: (0, 196, 86),
                 banner: (224, 255, 234),
@@ -70,6 +74,8 @@ impl Theme {
                 seaweed_tip: (242, 166, 40),
                 bubble: (255, 232, 178),
                 food: (255, 244, 164),
+                predator: (255, 128, 56),
+                predator_lunge: (255, 86, 48),
                 whale: (255, 206, 84),
                 whale_wave: (214, 134, 24),
                 banner: (255, 242, 196),
@@ -87,6 +93,8 @@ impl Theme {
                 seaweed_tip: (96, 244, 196),
                 bubble: (208, 248, 255),
                 food: (255, 214, 92),
+                predator: (186, 224, 255),
+                predator_lunge: (255, 118, 118),
                 whale: (132, 232, 255),
                 whale_wave: (38, 186, 232),
                 banner: (234, 252, 255),
@@ -177,6 +185,18 @@ impl FishSpecies {
 
     fn max_speed(self) -> f32 {
         self.base_speed() * 1.9
+    }
+
+    fn is_schooling(self) -> bool {
+        matches!(self, FishSpecies::Minnow | FishSpecies::StarTetra)
+    }
+
+    fn fear_radius(self) -> f32 {
+        match self {
+            FishSpecies::Minnow | FishSpecies::StarTetra => 235.0,
+            FishSpecies::Classic | FishSpecies::Angelfish => 165.0,
+            FishSpecies::ReefTang | FishSpecies::FancyKoi => 115.0,
+        }
     }
 
     fn sprite(self, facing_right: bool, frame: usize, eating: bool) -> &'static [&'static str] {
@@ -272,7 +292,53 @@ pub struct Fish {
     pub anim_timer: f32,
     pub anim_frame: usize,
     pub eating_timer: f32,
+    pub panic_timer: f32,
     pub bubble_cooldown: f32,
+}
+
+/// Hunting state machine for the patrolling ASCII shark predator.
+#[derive(Debug, Clone, Copy)]
+pub enum PredatorState {
+    Patrol { scan_cooldown: f32 },
+    Chase { target_idx: usize, timer: f32 },
+    Cooldown(f32),
+}
+
+/// Multi-line ASCII predator shark that patrols and lunges at fish schools.
+#[derive(Debug, Clone)]
+pub struct Predator {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub facing_right: bool,
+    pub preferred_dir_x: f32,
+    pub preferred_y: f32,
+    pub bob_phase: f32,
+    pub anim_timer: f32,
+    pub anim_frame: usize,
+    pub bubble_cooldown: f32,
+    pub state: PredatorState,
+}
+
+impl Predator {
+    const APPROX_CHAR_WIDTH: f32 = 12.0;
+    const LINE_COUNT: f32 = 3.0;
+
+    fn is_lunging(&self) -> bool {
+        matches!(self.state, PredatorState::Chase { .. })
+    }
+
+    fn sprite(&self) -> &'static [&'static str] {
+        match (self.facing_right, self.is_lunging(), self.anim_frame & 1) {
+            (true, true, _) => &["        /\\", "\\______/  °>", "/      \\__<"],
+            (true, false, 0) => &["        /\\", "\\______/  °\\", "/      \\___/"],
+            (true, false, _) => &["        /\\", "~\\_____/  °\\", " /     \\___/"],
+            (false, true, _) => &["   /\\", "<°  \\______/", " >__/      \\"],
+            (false, false, 0) => &["   /\\", "/°  \\______/", "\\___/      \\"],
+            (false, false, _) => &["   /\\", "/°  \\_____/~", "\\___/     \\"],
+        }
+    }
 }
 
 /// Pulsing, drifting ASCII jellyfish.
@@ -403,6 +469,8 @@ pub struct Aquarium {
     theme: Theme,
     rng: Rng,
     fishes: Vec<Fish>,
+    predators: Vec<Predator>,
+    predator_enabled: bool,
     jellyfishes: Vec<Jellyfish>,
     seaweeds: Vec<Seaweed>,
     bubbles: Vec<Bubble>,
@@ -425,7 +493,9 @@ impl Aquarium {
             time: 0.0,
             theme: Theme::OceanCyan,
             rng: Rng::new(seed),
-            fishes: Vec::with_capacity(24),
+            fishes: Vec::with_capacity(32),
+            predators: Vec::with_capacity(2),
+            predator_enabled: true,
             jellyfishes: Vec::with_capacity(4),
             seaweeds: Vec::with_capacity(16),
             bubbles: Vec::with_capacity(32),
@@ -439,24 +509,27 @@ impl Aquarium {
     }
 
     fn populate_initial_scene(&mut self) {
-        // Spawn balanced initial ecosystem across all 6 fish species
-        let initial_species = [
+        // Spawn two distinct tight schooling groups (Minnows & Star Tetras)
+        self.spawn_school(FishSpecies::Minnow, 8, 0.28, 0.42);
+        self.spawn_school(FishSpecies::StarTetra, 6, 0.68, 0.56);
+
+        // Spawn larger solitary / reef fish
+        let reef_species = [
             FishSpecies::Classic,
             FishSpecies::Classic,
-            FishSpecies::StarTetra,
-            FishSpecies::StarTetra,
-            FishSpecies::StarTetra,
-            FishSpecies::Minnow,
-            FishSpecies::Minnow,
-            FishSpecies::Minnow,
             FishSpecies::Angelfish,
             FishSpecies::Angelfish,
             FishSpecies::ReefTang,
             FishSpecies::ReefTang,
             FishSpecies::FancyKoi,
         ];
-        for species in initial_species {
+        for species in reef_species {
             self.spawn_fish_of_species(species);
+        }
+
+        // Spawn patrolling predator shark (enabled by default)
+        if self.predator_enabled {
+            self.spawn_predator();
         }
 
         // Spawn 2 drifting jellyfish
@@ -475,6 +548,83 @@ impl Aquarium {
         }
 
         self.rebuild_seaweeds();
+    }
+
+    fn spawn_school(&mut self, species: FishSpecies, count: usize, rel_x: f32, rel_y: f32) {
+        let facing_right = (self.rng.next_u64() & 1) == 0;
+        let dir = if facing_right { 1.0 } else { -1.0 };
+        let center_x = (self.width * rel_x).clamp(110.0, (self.width - 140.0).max(120.0));
+        let center_y = (self.height * rel_y).clamp(90.0, (self.height - 150.0).max(110.0));
+        let school_color = self.rng.range_usize(0, 4);
+
+        for _ in 0..count {
+            let speed = species.base_speed() * self.rng.range_f32(0.92, 1.12);
+            let x = (center_x + self.rng.range_f32(-75.0, 75.0))
+                .clamp(64.0, (self.width - 96.0).max(80.0));
+            let y = (center_y + self.rng.range_f32(-48.0, 48.0))
+                .clamp(56.0, (self.height - 110.0).max(80.0));
+
+            self.fishes.push(Fish {
+                x,
+                y,
+                vx: dir * speed,
+                vy: self.rng.range_f32(-6.0, 6.0),
+                facing_right,
+                species,
+                color_idx: school_color,
+                bob_phase: self.rng.range_f32(0.0, TAU),
+                bob_freq: self.rng.range_f32(1.8, 2.8),
+                bob_amp: self.rng.range_f32(2.5, 6.5),
+                wander_timer: self.rng.range_f32(2.5, 6.0),
+                preferred_dir_x: dir,
+                preferred_y: center_y,
+                anim_timer: 0.0,
+                anim_frame: 0,
+                eating_timer: 0.0,
+                panic_timer: 0.0,
+                bubble_cooldown: self.rng.range_f32(4.0, 14.0),
+            });
+        }
+    }
+
+    fn spawn_predator(&mut self) {
+        let facing_right = (self.rng.next_u64() & 1) == 0;
+        let dir = if facing_right { 1.0 } else { -1.0 };
+        let y = self
+            .rng
+            .range_f32(self.height * 0.24, (self.height * 0.65).max(160.0));
+        let x = if facing_right {
+            130.0
+        } else {
+            (self.width - 150.0).max(140.0)
+        };
+        self.predators.push(Predator {
+            x,
+            y,
+            vx: dir * 60.0,
+            vy: 0.0,
+            facing_right,
+            preferred_dir_x: dir,
+            preferred_y: y,
+            bob_phase: self.rng.range_f32(0.0, TAU),
+            anim_timer: 0.0,
+            anim_frame: 0,
+            bubble_cooldown: self.rng.range_f32(2.0, 5.0),
+            state: PredatorState::Patrol {
+                scan_cooldown: self.rng.range_f32(3.0, 6.0),
+            },
+        });
+    }
+
+    pub fn set_predator_enabled(&mut self, enabled: bool) {
+        self.predator_enabled = enabled;
+        if enabled {
+            if self.predators.is_empty() {
+                self.spawn_predator();
+            }
+        } else {
+            self.predators.clear();
+        }
     }
 
     fn rebuild_seaweeds(&mut self) {
@@ -549,6 +699,7 @@ impl Aquarium {
             anim_timer: 0.0,
             anim_frame: 0,
             eating_timer: 0.0,
+            panic_timer: 0.0,
             bubble_cooldown: self.rng.range_f32(2.5, 9.0),
         });
     }
@@ -637,11 +788,184 @@ impl Aquarium {
         self.time += dt;
 
         self.update_foods(dt);
+        self.update_predators(dt);
         self.update_fishes(dt);
         self.update_jellyfishes(dt);
         self.update_whales(dt);
         self.update_bubbles(dt);
         self.try_launch_pending_alerts();
+    }
+
+    fn update_predators(&mut self, dt: f32) {
+        if self.predators.is_empty() {
+            return;
+        }
+
+        let margin_x = 120.0_f32;
+        let margin_top = 64.0_f32;
+        let margin_bottom = (self.height * 0.16).max(120.0);
+
+        let mut burst_bubbles: [(f32, f32); 8] = [(0.0, 0.0); 8];
+        let mut burst_count = 0usize;
+
+        for pred in &mut self.predators {
+            let mut steer_x = 0.0_f32;
+            let mut steer_y = 0.0_f32;
+            let mut max_speed = 72.0_f32;
+
+            match pred.state {
+                PredatorState::Cooldown(rem) => {
+                    let next = rem - dt;
+                    if next <= 0.0 {
+                        pred.state = PredatorState::Patrol {
+                            scan_cooldown: self.rng.range_f32(1.5, 3.5),
+                        };
+                    } else {
+                        pred.state = PredatorState::Cooldown(next);
+                    }
+                    let target_vx = pred.preferred_dir_x * 54.0;
+                    let target_vy = ((pred.preferred_y - pred.y) * 0.4).clamp(-26.0, 26.0);
+                    steer_x += (target_vx - pred.vx) * 1.1;
+                    steer_y += (target_vy - pred.vy) * 1.1;
+                }
+                PredatorState::Patrol { scan_cooldown } => {
+                    let target_vx = pred.preferred_dir_x * 62.0;
+                    let target_vy = ((pred.preferred_y - pred.y) * 0.45).clamp(-30.0, 30.0);
+                    steer_x += (target_vx - pred.vx) * 1.15;
+                    steer_y += (target_vy - pred.vy) * 1.15;
+
+                    let next_scan = scan_cooldown - dt;
+                    if next_scan <= 0.0 {
+                        // Prefer chasing schooling small fish within 380px
+                        let mut best_target: Option<usize> = None;
+                        let mut best_d2 = 380.0_f32 * 380.0_f32;
+                        for (idx, fish) in self.fishes.iter().enumerate() {
+                            if !fish.species.is_schooling() && fish.species != FishSpecies::Classic
+                            {
+                                continue;
+                            }
+                            let dx = fish.x - pred.x;
+                            let dy = fish.y - pred.y;
+                            let d2 = dx * dx + dy * dy;
+                            if d2 < best_d2 && d2 > 55.0 * 55.0 {
+                                best_d2 = d2;
+                                best_target = Some(idx);
+                            }
+                        }
+                        if let Some(target_idx) = best_target {
+                            pred.state = PredatorState::Chase {
+                                target_idx,
+                                timer: self.rng.range_f32(2.8, 4.2),
+                            };
+                        } else {
+                            pred.state = PredatorState::Patrol { scan_cooldown: 1.2 };
+                            pred.preferred_y = self
+                                .rng
+                                .range_f32(margin_top + 24.0, (self.height - margin_bottom).max(140.0));
+                        }
+                    } else {
+                        pred.state = PredatorState::Patrol {
+                            scan_cooldown: next_scan,
+                        };
+                    }
+                }
+                PredatorState::Chase { target_idx, timer } => {
+                    max_speed = 152.0;
+                    let next_timer = timer - dt;
+                    if next_timer <= 0.0 || target_idx >= self.fishes.len() {
+                        pred.state = PredatorState::Cooldown(self.rng.range_f32(5.5, 9.5));
+                    } else {
+                        let target = &self.fishes[target_idx];
+                        let dx = target.x - pred.x;
+                        let dy = target.y - pred.y;
+                        let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+
+                        if dist < 44.0 {
+                            // Snap scatter burst — fish dart away safely, shark circles off
+                            if burst_count + 3 <= burst_bubbles.len() {
+                                burst_bubbles[burst_count] = (target.x, target.y - 6.0);
+                                burst_bubbles[burst_count + 1] = (target.x + 12.0, target.y - 12.0);
+                                burst_bubbles[burst_count + 2] = (target.x - 10.0, target.y - 4.0);
+                                burst_count += 3;
+                            }
+                            pred.preferred_y = self
+                                .rng
+                                .range_f32(margin_top + 24.0, (self.height - margin_bottom).max(140.0));
+                            pred.state = PredatorState::Cooldown(self.rng.range_f32(6.0, 10.0));
+                        } else {
+                            let desired_vx = (dx / dist) * max_speed;
+                            let desired_vy = (dy / dist) * max_speed;
+                            steer_x += (desired_vx - pred.vx) * 3.1;
+                            steer_y += (desired_vy - pred.vy) * 3.1;
+                            pred.state = PredatorState::Chase {
+                                target_idx,
+                                timer: next_timer,
+                            };
+                        }
+                    }
+                }
+            }
+
+            // Soft boundary turnaround
+            let right_bound = self.width - margin_x;
+            let bottom_bound = (self.height - margin_bottom).max(margin_top + 80.0);
+            if pred.x < margin_x {
+                steer_x += 230.0 * ((margin_x - pred.x) / margin_x).max(0.25);
+                pred.preferred_dir_x = 1.0;
+            } else if pred.x > right_bound {
+                steer_x -= 230.0 * ((pred.x - right_bound) / margin_x).max(0.25);
+                pred.preferred_dir_x = -1.0;
+            }
+            if pred.y < margin_top {
+                steer_y += 180.0;
+            } else if pred.y > bottom_bound {
+                steer_y -= 180.0;
+            }
+
+            pred.vx += steer_x * dt;
+            pred.vy += steer_y * dt;
+            let spd_sq = pred.vx * pred.vx + pred.vy * pred.vy;
+            if spd_sq > max_speed * max_speed {
+                let scale = max_speed / spd_sq.sqrt();
+                pred.vx *= scale;
+                pred.vy *= scale;
+            }
+
+            pred.x = (pred.x + pred.vx * dt).clamp(16.0, self.width - 32.0);
+            pred.y = (pred.y + pred.vy * dt).clamp(24.0, self.height - 64.0);
+
+            if pred.vx > 14.0 {
+                pred.facing_right = true;
+            } else if pred.vx < -14.0 {
+                pred.facing_right = false;
+            }
+
+            pred.bob_phase += dt * 1.4;
+            let anim_rate = if pred.is_lunging() { 5.0 } else { 2.4 };
+            pred.anim_timer += dt * anim_rate;
+            if pred.anim_timer >= 1.0 {
+                pred.anim_timer -= 1.0;
+                pred.anim_frame ^= 1;
+            }
+
+            pred.bubble_cooldown -= dt;
+            if pred.bubble_cooldown <= 0.0 {
+                pred.bubble_cooldown = if pred.is_lunging() {
+                    0.35
+                } else {
+                    self.rng.range_f32(2.8, 6.0)
+                };
+                if burst_count < burst_bubbles.len() {
+                    let tail_offset = if pred.facing_right { -42.0 } else { 42.0 };
+                    burst_bubbles[burst_count] = (pred.x + tail_offset, pred.y);
+                    burst_count += 1;
+                }
+            }
+        }
+
+        for &(bx, by) in &burst_bubbles[..burst_count] {
+            self.spawn_bubble(bx, by);
+        }
     }
 
     fn update_foods(&mut self, dt: f32) {
@@ -675,13 +999,20 @@ impl Aquarium {
                 (f.x, f.y, f.vx, f.vy, f.species, f.facing_right)
             };
 
-            // 1. Flocking & school avoidance (separation, alignment, cohesion)
+            // 1. Flocking & school avoidance (stronger Boids for schooling species)
+            let is_schooler = fspecies.is_schooling();
+            let neighbor_radius = if is_schooler { 270.0_f32 } else { 200.0_f32 };
+            let sep_radius = if is_schooler { 44.0_f32 } else { 76.0_f32 };
+            let neighbor_r2 = neighbor_radius * neighbor_radius;
+
             let mut sep_x = 0.0_f32;
             let mut sep_y = 0.0_f32;
             let mut ali_x = 0.0_f32;
             let mut ali_y = 0.0_f32;
             let mut coh_x = 0.0_f32;
             let mut coh_y = 0.0_f32;
+            let mut avg_pref_dir = 0.0_f32;
+            let mut avg_pref_y = 0.0_f32;
             let mut school_neighbors = 0.0_f32;
 
             for j in 0..count {
@@ -692,24 +1023,31 @@ impl Aquarium {
                 let dx = fx - other.x;
                 let dy = fy - other.y;
                 let dist_sq = dx * dx + dy * dy;
-                if dist_sq < 0.001 || dist_sq > 210.0 * 210.0 {
+                if dist_sq < 0.001 || dist_sq > neighbor_r2 {
                     continue;
                 }
                 let dist = dist_sq.sqrt();
 
-                // Personal-space separation against ALL nearby fish
-                if dist < 76.0 {
-                    let strength = (76.0 - dist) / 76.0;
-                    sep_x += (dx / dist) * strength * 130.0;
-                    sep_y += (dy / dist) * strength * 95.0;
+                // Personal-space separation (tighter within a school, wider between different species)
+                let local_sep = if other.species == fspecies {
+                    sep_radius
+                } else {
+                    72.0
+                };
+                if dist < local_sep {
+                    let strength = (local_sep - dist) / local_sep;
+                    sep_x += (dx / dist) * strength * 135.0;
+                    sep_y += (dy / dist) * strength * 100.0;
                 }
 
-                // Alignment + gentle cohesion within the same species
-                if other.species == fspecies && dist < 210.0 {
+                // Alignment + cohesion within the same species
+                if other.species == fspecies && dist < neighbor_radius {
                     ali_x += other.vx;
                     ali_y += other.vy;
                     coh_x += other.x;
                     coh_y += other.y;
+                    avg_pref_dir += other.preferred_dir_x;
+                    avg_pref_y += other.preferred_y;
                     school_neighbors += 1.0;
                 }
             }
@@ -720,30 +1058,76 @@ impl Aquarium {
             if school_neighbors > 0.0 {
                 let avg_vx = ali_x / school_neighbors;
                 let avg_vy = ali_y / school_neighbors;
-                steer_x += (avg_vx - fvx) * 0.65;
-                steer_y += (avg_vy - fvy) * 0.55;
+                let (ali_w, coh_w) = if is_schooler {
+                    (1.85_f32, 0.85_f32)
+                } else {
+                    (0.65_f32, 0.22_f32)
+                };
+                steer_x += (avg_vx - fvx) * ali_w;
+                steer_y += (avg_vy - fvy) * (ali_w * 0.85);
 
                 let center_x = coh_x / school_neighbors;
                 let center_y = coh_y / school_neighbors;
-                steer_x += (center_x - fx) * 0.22;
-                steer_y += (center_y - fy) * 0.18;
+                steer_x += (center_x - fx) * coh_w;
+                steer_y += (center_y - fy) * (coh_w * 0.85);
+
+                // Gently harmonize school cruise heading & depth so the school sweeps together
+                if is_schooler {
+                    let school_dir = avg_pref_dir / school_neighbors;
+                    let school_y = avg_pref_y / school_neighbors;
+                    let me = &mut self.fishes[i];
+                    if school_dir.abs() > 0.2 {
+                        me.preferred_dir_x = if school_dir >= 0.0 { 1.0 } else { -1.0 };
+                    }
+                    me.preferred_y += (school_y - me.preferred_y) * (1.2 * dt).min(1.0);
+                }
             }
 
-            // 2. Interactive food detection & pursuit
+            // 1b. Predator avoidance — panic scatter / flee reflex!
+            let mut fleeing = false;
+            let fear_r = fspecies.fear_radius();
+            let fear_r2 = fear_r * fear_r;
+            for pred in &self.predators {
+                let dx = fx - pred.x;
+                let dy = fy - pred.y;
+                let d2 = dx * dx + dy * dy;
+                if d2 < fear_r2 {
+                    fleeing = true;
+                    let dist = d2.sqrt().max(1.0);
+                    let urgency = ((fear_r - dist) / fear_r).clamp(0.25, 1.0);
+                    let nx = dx / dist;
+                    let ny = dy / dist;
+                    // Fan-out perpendicular component gives dramatic school scatter burst
+                    let fan_sign = if (i & 1) == 0 { 1.0 } else { -1.0 };
+                    let scatter_x = nx - ny * 0.35 * fan_sign;
+                    let scatter_y = ny + nx * 0.35 * fan_sign;
+                    let burst = 520.0 * urgency;
+                    steer_x += scatter_x * burst;
+                    steer_y += scatter_y * burst;
+                    self.fishes[i].panic_timer = self.fishes[i].panic_timer.max(1.25 * urgency);
+                    if scatter_x.abs() > 0.15 {
+                        self.fishes[i].preferred_dir_x = if scatter_x >= 0.0 { 1.0 } else { -1.0 };
+                    }
+                }
+            }
+
+            // 2. Interactive food detection & pursuit (suppressed while actively fleeing predator)
             let mut chasing_food = false;
             let mut nearest_food_idx: Option<usize> = None;
             let mut nearest_dist_sq = 540.0_f32 * 540.0_f32;
 
-            for (fi, food) in self.foods.iter().enumerate() {
-                if food.eaten {
-                    continue;
-                }
-                let dx = food.x - fx;
-                let dy = food.y - fy;
-                let d2 = dx * dx + dy * dy;
-                if d2 < nearest_dist_sq {
-                    nearest_dist_sq = d2;
-                    nearest_food_idx = Some(fi);
+            if !fleeing {
+                for (fi, food) in self.foods.iter().enumerate() {
+                    if food.eaten {
+                        continue;
+                    }
+                    let dx = food.x - fx;
+                    let dy = food.y - fy;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < nearest_dist_sq {
+                        nearest_dist_sq = d2;
+                        nearest_food_idx = Some(fi);
+                    }
                 }
             }
 
@@ -786,7 +1170,7 @@ impl Aquarium {
                 }
             }
 
-            if !chasing_food {
+            if !chasing_food && !fleeing {
                 let target_vx = fish.preferred_dir_x * fspecies.base_speed();
                 let target_vy = ((fish.preferred_y - fish.y) * 0.45).clamp(-35.0, 35.0);
                 steer_x += (target_vx - fish.vx) * 1.15;
@@ -819,8 +1203,11 @@ impl Aquarium {
             fish.vx += steer_x * dt;
             fish.vy += steer_y * dt;
 
-            // Clamp velocity to natural aquatic range
-            let max_spd = if chasing_food {
+            // Clamp velocity to natural aquatic range (faster sprint while panicked/fleeing)
+            let is_panicked = fish.panic_timer > 0.0 || fleeing;
+            let max_spd = if is_panicked {
+                fspecies.base_speed() * 2.25
+            } else if chasing_food {
                 fspecies.max_speed()
             } else {
                 fspecies.base_speed() * 1.35
@@ -830,7 +1217,7 @@ impl Aquarium {
                 let scale = max_spd / speed_sq.sqrt();
                 fish.vx *= scale;
                 fish.vy *= scale;
-            } else if !chasing_food && speed_sq < 22.0 * 22.0 {
+            } else if !chasing_food && !is_panicked && speed_sq < 22.0 * 22.0 {
                 let dir = if fish.preferred_dir_x >= 0.0 {
                     1.0
                 } else {
@@ -849,9 +1236,10 @@ impl Aquarium {
                 fish.facing_right = false;
             }
 
-            // Tail / fin animation speed scales smoothly with swimming velocity
-            let speed_norm = (speed_sq.sqrt() / fspecies.base_speed()).clamp(0.6, 2.2);
-            fish.anim_timer += dt * (2.6 * speed_norm);
+            // Tail / fin animation speed scales smoothly with swimming velocity & panic
+            let panic_boost = if is_panicked { 1.45 } else { 1.0 };
+            let speed_norm = (speed_sq.sqrt() / fspecies.base_speed()).clamp(0.6, 2.4);
+            fish.anim_timer += dt * (2.6 * speed_norm * panic_boost);
             if fish.anim_timer >= 1.0 {
                 fish.anim_timer -= 1.0;
                 fish.anim_frame ^= 1;
@@ -859,6 +1247,9 @@ impl Aquarium {
 
             if fish.eating_timer > 0.0 {
                 fish.eating_timer = (fish.eating_timer - dt).max(0.0);
+            }
+            if fish.panic_timer > 0.0 {
+                fish.panic_timer = (fish.panic_timer - dt).max(0.0);
             }
 
             // Occasional mouth bubbles
@@ -1101,6 +1492,31 @@ impl Aquarium {
             }
         }
 
+        // 5b. Patrolling / hunting ASCII predator sharks
+        for pred in &self.predators {
+            let bob_y = pred.bob_phase.sin() * 4.5;
+            let lines = pred.sprite();
+            let half_w = (Predator::APPROX_CHAR_WIDTH * cell_w) * 0.5;
+            let half_h = (Predator::LINE_COUNT * cell_h) * 0.5;
+            let base_x = (pred.x - half_w).round() as i32;
+            let base_y = (pred.y + bob_y - half_h).round() as i32;
+            let color = if pred.is_lunging() {
+                palette.predator_lunge
+            } else {
+                palette.predator
+            };
+
+            for (row, &line) in lines.iter().enumerate() {
+                emit(
+                    base_x,
+                    base_y + (row as f32 * cell_h).round() as i32,
+                    line,
+                    color,
+                    250,
+                );
+            }
+        }
+
         // 6. Alert Whales towing CLI / Webhook banners
         for whale in &self.active_whales {
             let bob_y = whale.bob_phase.sin() * 6.0;
@@ -1203,6 +1619,50 @@ mod tests {
         let sanitized = sanitize_alert_message(&long);
         assert!(sanitized.ends_with("..."));
         assert!(sanitized.len() <= 100);
+    }
+
+    #[test]
+    fn schooling_fish_populate_and_stay_valid() {
+        let mut aq = Aquarium::new(1920.0, 1080.0, 123);
+        let schooling_count = aq
+            .fishes
+            .iter()
+            .filter(|f| f.species.is_schooling())
+            .count();
+        assert!(schooling_count >= 12, "Should spawn dense schools of Minnow and StarTetra");
+
+        for _ in 0..240 {
+            aq.update(1.0 / 30.0);
+        }
+        for fish in &aq.fishes {
+            assert!(fish.x.is_finite() && fish.y.is_finite());
+        }
+    }
+
+    #[test]
+    fn predator_triggers_panic_flee_in_nearby_minnow() {
+        let mut aq = Aquarium::new(1600.0, 900.0, 55);
+        assert_eq!(aq.predators.len(), 1);
+        // Position a Minnow right in front of the predator shark
+        let shark_x = aq.predators[0].x;
+        let shark_y = aq.predators[0].y;
+        let minnow_idx = aq
+            .fishes
+            .iter()
+            .position(|f| f.species == FishSpecies::Minnow)
+            .expect("Minnow should exist");
+        aq.fishes[minnow_idx].x = (shark_x + 60.0).min(1500.0);
+        aq.fishes[minnow_idx].y = shark_y;
+        aq.fishes[minnow_idx].panic_timer = 0.0;
+
+        aq.update(1.0 / 30.0);
+        assert!(
+            aq.fishes[minnow_idx].panic_timer > 0.0,
+            "Minnow near predator shark should trigger panic flee reflex"
+        );
+
+        aq.set_predator_enabled(false);
+        assert!(aq.predators.is_empty());
     }
 
     #[test]
