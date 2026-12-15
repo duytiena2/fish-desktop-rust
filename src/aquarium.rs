@@ -3023,7 +3023,20 @@ fn emit_fish_entity<F>(
     let bob_y = (time * fish.bob_freq + fish.bob_phase).sin() * fish.bob_amp * wave_depth_scale;
     let eating = fish.eating_timer > 0.0;
     let visual_right = fish.turn_visual >= 0.0;
-    let lines = fish.species.sprite(visual_right, fish.anim_frame, eating);
+    // Sync the 4-phase tail swish sprite directly with the tail-tip sine wave (`s = 1.0`)
+    // so `/` and `\` always tilt cleanly in the exact direction the tail is sweeping!
+    let tail_angle = fish.swim_phase - profile.wave_cycles * TAU;
+    let tail_sin = tail_angle.sin();
+    let tail_frame = if tail_sin < -0.45 {
+        0usize // tail swept up (wave_y < 0)
+    } else if tail_sin > 0.45 {
+        2usize // tail swept down (wave_y > 0)
+    } else if tail_angle.cos() >= 0.0 {
+        1usize // passing center: wide V tail fan
+    } else {
+        3usize // passing center: tucked thrust stroke
+    };
+    let lines = fish.species.sprite(visual_right, tail_frame, eating);
 
     let maturity_boost = if fish.meals_eaten >= 3 { 1.12 } else { 1.0 };
     let speed_now = (fish.vx * fish.vx + fish.vy * fish.vy).sqrt();
@@ -3156,9 +3169,16 @@ fn emit_3d_spine_sprite<F>(
 
             let row_offset = (row_idx as f32) - center_row;
             let fin_lag = if row_offset.abs() > 0.25 { 0.16 } else { 0.0 };
-            let wave_val =
-                (swim_phase - s * wave_cycles * TAU - fin_lag).sin() * wave_amp * wave_env;
-            let wave_x = nx * wave_val * 0.92;
+            let wave_phase = swim_phase - s * wave_cycles * TAU - fin_lag;
+            let wave_sin = wave_phase.sin();
+            let wave_val = wave_sin * wave_amp * wave_env;
+            // Subtle 3D foreshortening as the tail sweeps sideways out of the screen plane
+            let tail_pull = if s > 0.45 {
+                tx * ((s - 0.45) / 0.55) * (wave_sin * wave_sin) * (wave_amp * 0.42)
+            } else {
+                0.0
+            };
+            let wave_x = nx * wave_val * 0.92 + tail_pull;
             let wave_y = wave_val * (0.68 * tx.abs() + 0.25);
 
             let px = (sx - ox + wave_x - char_cw * 0.5).round() as i32;
