@@ -333,7 +333,7 @@ pub struct Fish {
     pub bubble_cooldown: f32,
 }
 
-/// Floating ASCII text effect (`*chomp*`, `*crunch*`, `gulp`, `yum`, `*shiny!*`) when a fish eats or spawns.
+/// Floating ASCII text effect (`*chomp*`, `*crunch*`, `gulp`, `yum`, `*shiny!*`, `*CHOMP!*`) when a fish or shark eats.
 #[derive(Debug, Clone)]
 pub struct EatPopup {
     pub x: f32,
@@ -346,6 +346,34 @@ pub struct EatPopup {
     pub max_age: f32,
     /// Optional fish index to track smoothly above the fish (used for `*shiny!*`).
     pub follow_fish: Option<usize>,
+    /// Optional custom RGB color (used for dramatic crimson shark bite popups).
+    pub color_override: Option<Rgb>,
+}
+
+/// Visual kind for transient ASCII particles spawned when a shark catches a fish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BiteParticleKind {
+    /// Vivid radial burst sparks / crimson droplets exploding from the bite point.
+    Spark,
+    /// Expanding water shockwave & foam ring around the impact.
+    Splash,
+    /// Tiny sinking ASCII fishbone relic (`>x<`, `x-‹`) drifting gently downward.
+    Bone,
+}
+
+/// Transient ASCII impact particle spawned when the shark catches & eats a fish.
+#[derive(Debug, Clone)]
+pub struct BiteParticle {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub sway_phase: f32,
+    pub glyph: &'static str,
+    pub kind: BiteParticleKind,
+    pub age: f32,
+    pub max_age: f32,
+    pub scale_idx: usize,
 }
 
 /// Hunting state machine for the patrolling ASCII shark predator.
@@ -375,6 +403,7 @@ pub struct Predator {
     pub vz: f32,
     pub preferred_z: f32,
     pub enraged_timer: f32,
+    pub bite_timer: f32,
     pub preferred_dir_x: f32,
     pub preferred_y: f32,
     pub bob_phase: f32,
@@ -389,7 +418,19 @@ impl Predator {
         matches!(self.state, PredatorState::Chase { .. })
     }
 
+    fn is_biting(&self) -> bool {
+        self.bite_timer > 0.0
+    }
+
     fn sprite_for_dir(&self, visual_right: bool) -> &'static [&'static str] {
+        if self.is_biting() {
+            return match (visual_right, self.anim_frame & 1) {
+                (true, 0) => &["    ▁▁◣▁▁", "╲▁▁╱ ‹‹‹ ◉╳", "╱▔▔╲▔◤▔▔▔◀"],
+                (true, _) => &["    ▁▁◣▁▁", ")▁▁╱ ‹‹‹ ◉<", ")▔▔╲▔◤▔▔▔<"],
+                (false, 0) => &["  ▁▁◢▁▁", "╳◉ ››› ╲▁▁╱", " ▶▔▔▔◥▔╱▔▔╲"],
+                (false, _) => &["  ▁▁◢▁▁", ">◉ ››› ╲▁▁(", " >▔▔▔◥▔╱▔▔("],
+            };
+        }
         match (visual_right, self.is_lunging(), self.anim_frame & 1) {
             (true, true, 0) => &["    ▁▁◣▁▁", "╲▁▁╱ ‹‹‹ ◉╲", "╱▔▔╲▔◤▔▔▔◀"],
             (true, true, _) => &["    ▁▁◣▁▁", ")▁▁╱ ‹‹‹ ◉╲", ")▔▔╲▔◤▔▔▔◀"],
@@ -604,6 +645,9 @@ pub struct Aquarium {
     bubbles: Vec<Bubble>,
     foods: Vec<FoodPellet>,
     eat_popups: Vec<EatPopup>,
+    bite_particles: Vec<BiteParticle>,
+    respawn_queue: Vec<(FishSpecies, f32)>,
+    shark_meals_eaten: u32,
     active_whales: Vec<AlertWhale>,
     pending_alerts: VecDeque<(AlertMood, String)>,
     ambient_bubble_timer: f32,
@@ -621,6 +665,7 @@ const MAX_FISHES: usize = 80;
 const MAX_BUBBLES: usize = 96;
 const MAX_FOOD_PELLETS: usize = 64;
 const MAX_EAT_POPUPS: usize = 24;
+const MAX_BITE_PARTICLES: usize = 56;
 const MAX_ACTIVE_WHALES: usize = 2;
 const POMODORO_INTERVAL_SECS: f32 = 45.0 * 60.0;
 /// Virtual tank depth in pixels used to convert normalized `z` (`0.0..1.0`) to metric 3D distance.
@@ -663,6 +708,9 @@ impl Aquarium {
             bubbles: Vec::with_capacity(48),
             foods: Vec::with_capacity(32),
             eat_popups: Vec::with_capacity(MAX_EAT_POPUPS),
+            bite_particles: Vec::with_capacity(MAX_BITE_PARTICLES),
+            respawn_queue: Vec::with_capacity(8),
+            shark_meals_eaten: 0,
             active_whales: Vec::with_capacity(MAX_ACTIVE_WHALES),
             pending_alerts: VecDeque::new(),
             ambient_bubble_timer: 0.0,
@@ -915,6 +963,7 @@ impl Aquarium {
             vz: 0.0,
             preferred_z: 0.55,
             enraged_timer: 0.0,
+            bite_timer: 0.0,
             preferred_dir_x: dir,
             preferred_y: y,
             bob_phase: self.rng.range_f32(0.0, TAU),
@@ -1088,18 +1137,34 @@ impl Aquarium {
         }
     }
 
-    fn remove_oldest_fish(&mut self) {
-        if self.fishes.is_empty() {
+    fn remove_fish_at(&mut self, remove_idx: usize) {
+        if remove_idx >= self.fishes.len() {
             return;
         }
-        self.fishes.remove(0);
+        self.fishes.remove(remove_idx);
         for p in &mut self.eat_popups {
             p.follow_fish = match p.follow_fish {
-                Some(0) => None,
-                Some(idx) => Some(idx - 1),
-                None => None,
+                Some(idx) if idx == remove_idx => None,
+                Some(idx) if idx > remove_idx => Some(idx - 1),
+                other => other,
             };
         }
+        for pred in &mut self.predators {
+            if let PredatorState::Chase { target_idx, timer } = pred.state {
+                if target_idx == remove_idx {
+                    pred.state = PredatorState::Patrol { scan_cooldown: 1.4 };
+                } else if target_idx > remove_idx {
+                    pred.state = PredatorState::Chase {
+                        target_idx: target_idx - 1,
+                        timer,
+                    };
+                }
+            }
+        }
+    }
+
+    fn remove_oldest_fish(&mut self) {
+        self.remove_fish_at(0);
     }
 
     pub fn spawn_shiny_fish(&mut self) {
@@ -1354,7 +1419,7 @@ impl Aquarium {
     }
 
     fn spawn_eat_popup(&mut self, x: f32, y: f32, words: &'static [&'static str]) {
-        self.spawn_eat_popup_tracking(x, y, words, None);
+        self.spawn_eat_popup_colored(x, y, words, None, None);
     }
 
     fn spawn_eat_popup_tracking(
@@ -1363,6 +1428,17 @@ impl Aquarium {
         y: f32,
         words: &'static [&'static str],
         follow_fish: Option<usize>,
+    ) {
+        self.spawn_eat_popup_colored(x, y, words, follow_fish, None);
+    }
+
+    fn spawn_eat_popup_colored(
+        &mut self,
+        x: f32,
+        y: f32,
+        words: &'static [&'static str],
+        follow_fish: Option<usize>,
+        color_override: Option<Rgb>,
     ) {
         if words.is_empty() {
             return;
@@ -1389,10 +1465,13 @@ impl Aquarium {
             age: 0.0,
             max_age: if follow_fish.is_some() {
                 1.6
+            } else if color_override.is_some() {
+                1.55
             } else {
                 self.rng.range_f32(1.05, 1.45)
             },
             follow_fish,
+            color_override,
         });
     }
 
@@ -1412,7 +1491,9 @@ impl Aquarium {
         self.update_planktons(dt);
         self.update_whales(dt);
         self.update_bubbles(dt);
+        self.update_bite_particles(dt);
         self.update_eat_popups(dt);
+        self.update_respawn_queue(dt);
         self.update_pomodoro(dt);
         self.try_launch_pending_alerts();
     }
@@ -1504,8 +1585,199 @@ impl Aquarium {
         self.eat_popups.retain(|p| p.age < p.max_age);
     }
 
+    fn update_bite_particles(&mut self, dt: f32) {
+        let drag = (-3.0 * dt).exp();
+        let time = self.time;
+        for p in &mut self.bite_particles {
+            p.age += dt;
+            match p.kind {
+                BiteParticleKind::Spark => {
+                    p.vx *= drag;
+                    p.vy = p.vy * drag + 18.0 * dt;
+                    p.x += p.vx * dt;
+                    p.y += p.vy * dt;
+                }
+                BiteParticleKind::Splash => {
+                    p.vx *= (-4.2 * dt).exp();
+                    p.vy *= (-4.2 * dt).exp();
+                    p.x += p.vx * dt;
+                    p.y += p.vy * dt;
+                }
+                BiteParticleKind::Bone => {
+                    p.vx *= (-2.4 * dt).exp();
+                    p.vy = (p.vy + 22.0 * dt).min(36.0);
+                    p.x += (p.vx + (time * 3.8 + p.sway_phase).sin() * 16.0) * dt;
+                    p.y += p.vy * dt;
+                }
+            }
+        }
+        self.bite_particles.retain(|p| p.age < p.max_age);
+    }
+
+    fn update_respawn_queue(&mut self, dt: f32) {
+        if self.respawn_queue.is_empty() {
+            return;
+        }
+        let mut ready: Vec<FishSpecies> = Vec::new();
+        let mut i = 0;
+        while i < self.respawn_queue.len() {
+            self.respawn_queue[i].1 -= dt;
+            if self.respawn_queue[i].1 <= 0.0 {
+                let (species, _) = self.respawn_queue.swap_remove(i);
+                ready.push(species);
+            } else {
+                i += 1;
+            }
+        }
+        for species in ready {
+            if self.fishes.len() >= MAX_FISHES {
+                break;
+            }
+            let vp_idx = self.rng.range_usize(0, self.viewports.len());
+            let vp = self.viewports[vp_idx];
+            self.spawn_fish_in_viewport_z(vp, species, None);
+            if let Some(fish) = self.fishes.last_mut() {
+                // Enter smoothly from either outer edge of the viewport
+                let from_left = (self.rng.next_u64() & 1) == 0;
+                let dir = if from_left { 1.0 } else { -1.0 };
+                fish.x = if from_left {
+                    vp.left + 26.0
+                } else {
+                    (vp.right - 26.0).max(vp.left + 40.0)
+                };
+                fish.facing_right = from_left;
+                fish.turn_visual = dir;
+                fish.preferred_dir_x = dir;
+                fish.yaw = if from_left { 0.0 } else { PI };
+                fish.vx = dir * species.profile().base_speed;
+                let seg_len = fish_body_length_px(species, fish.z) / 7.0;
+                for k in 0..8 {
+                    fish.spine_x[k] = fish.x - dir * seg_len * (k as f32);
+                    fish.spine_y[k] = fish.y;
+                    fish.spine_z[k] = fish.z;
+                }
+            }
+        }
+    }
+
+    fn spawn_bite_particle(&mut self, particle: BiteParticle) {
+        if self.bite_particles.len() >= MAX_BITE_PARTICLES {
+            self.bite_particles.remove(0);
+        }
+        self.bite_particles.push(particle);
+    }
+
+    fn trigger_shark_bite_effects(&mut self, x: f32, y: f32, z: f32, species: FishSpecies) {
+        let scale_idx = z_to_scale_idx(z);
+
+        // 1. Dramatic burst of crimson/fiery droplets & scales radiating outward
+        const SPARK_GLYPHS: &[&str] = &["*", "+", "·", "~", "'", "°", "✦"];
+        for i in 0..14 {
+            let angle = (i as f32 / 14.0) * TAU + self.rng.range_f32(-0.22, 0.22);
+            let speed = self.rng.range_f32(55.0, 145.0);
+            let glyph = SPARK_GLYPHS[self.rng.range_usize(0, SPARK_GLYPHS.len())];
+            let sway_phase = self.rng.range_f32(0.0, TAU);
+            let max_age = self.rng.range_f32(0.60, 1.15);
+            self.spawn_bite_particle(BiteParticle {
+                x: x + angle.cos() * 4.0,
+                y: y + angle.sin() * 3.0,
+                vx: angle.cos() * speed,
+                vy: angle.sin() * speed * 0.78 - 10.0,
+                sway_phase,
+                glyph,
+                kind: BiteParticleKind::Spark,
+                age: 0.0,
+                max_age,
+                scale_idx: scale_idx.min(3),
+            });
+        }
+
+        // 2. Water shockwave & foam splash brackets expanding from impact
+        let splash_specs = [
+            (-10.0, -4.0, -78.0, -14.0, "("),
+            (10.0, -4.0, 78.0, -14.0, ")"),
+            (-6.0, 6.0, -52.0, 18.0, "~"),
+            (6.0, 6.0, 52.0, 18.0, "~"),
+        ];
+        for (dx, dy, vx, vy, glyph) in splash_specs {
+            self.spawn_bite_particle(BiteParticle {
+                x: x + dx,
+                y: y + dy,
+                vx,
+                vy,
+                sway_phase: 0.0,
+                glyph,
+                kind: BiteParticleKind::Splash,
+                age: 0.0,
+                max_age: 0.55,
+                scale_idx: scale_idx.clamp(1, 3),
+            });
+        }
+
+        // 3. Iconic tiny ASCII fishbone relic sinking gently with water sway
+        const BONE_GLYPHS: &[&str] = &[">x<", "x-‹", "><x"];
+        let bone_glyph = BONE_GLYPHS[self.rng.range_usize(0, BONE_GLYPHS.len())];
+        let bone_vx = self.rng.range_f32(-14.0, 14.0);
+        let bone_sway = self.rng.range_f32(0.0, TAU);
+        self.spawn_bite_particle(BiteParticle {
+            x,
+            y: y + 4.0,
+            vx: bone_vx,
+            vy: -12.0,
+            sway_phase: bone_sway,
+            glyph: bone_glyph,
+            kind: BiteParticleKind::Bone,
+            age: 0.0,
+            max_age: 1.65,
+            scale_idx: scale_idx.clamp(1, 3),
+        });
+
+        // 4. Cluster of 6 rising bubbles from the underwater snap
+        for _ in 0..6 {
+            let bx = x + self.rng.range_f32(-22.0, 22.0);
+            let by = y + self.rng.range_f32(-12.0, 12.0);
+            self.spawn_bubble(bx, by);
+        }
+
+        // 5. Bold crimson/lunge floating bite popup
+        let bite_color = self.theme.palette().predator_lunge;
+        self.spawn_eat_popup_colored(
+            x,
+            y - 6.0,
+            &["*CHOMP!*", "*SNAP!*", "*CRUNCH!*", "*GULP!*"],
+            None,
+            Some(bite_color),
+        );
+
+        // 6. Shockwave panic scatter on all nearby surviving fish
+        const SHOCK_RADIUS: f32 = 250.0;
+        let shock_r2 = SHOCK_RADIUS * SHOCK_RADIUS;
+        for fish in &mut self.fishes {
+            let dx = fish.x - x;
+            let dy = fish.y - y;
+            let d2 = dx * dx + dy * dy;
+            if d2 < shock_r2 {
+                let dist = d2.sqrt().max(1.0);
+                let urgency = ((SHOCK_RADIUS - dist) / SHOCK_RADIUS).clamp(0.3, 1.0);
+                let nx = dx / dist;
+                let ny = dy / dist;
+                fish.vx += nx * 135.0 * urgency;
+                fish.vy += ny * 105.0 * urgency;
+                fish.panic_timer = fish.panic_timer.max(2.0 * urgency);
+                if nx.abs() > 0.1 {
+                    fish.preferred_dir_x = if nx >= 0.0 { 1.0 } else { -1.0 };
+                }
+            }
+        }
+
+        // 7. Queue natural replacement from tank edge so the ecosystem stays vibrant
+        self.shark_meals_eaten = self.shark_meals_eaten.saturating_add(1);
+        let respawn_delay = self.rng.range_f32(6.5, 11.5);
+        self.respawn_queue.push((species, respawn_delay));
+    }
+
     fn update_predators(&mut self, dt: f32) {
-        if self.predators.is_empty() {
+        if self.predators.is_empty() || self.tank_style == TankStyle::ZenMinimal {
             return;
         }
 
@@ -1515,6 +1787,7 @@ impl Aquarium {
 
         let mut burst_bubbles: [(f32, f32); 8] = [(0.0, 0.0); 8];
         let mut burst_count = 0usize;
+        let mut caught_events: Vec<(usize, f32, f32, f32, FishSpecies)> = Vec::new();
 
         for idx in 0..self.predators.len() {
             let (px, pvx) = {
@@ -1528,6 +1801,9 @@ impl Aquarium {
             let safe_bot = (cur_bot.min(next_bot) - 125.0).max(safe_top + 80.0);
 
             let pred = &mut self.predators[idx];
+            if pred.bite_timer > 0.0 {
+                pred.bite_timer = (pred.bite_timer - dt).max(0.0);
+            }
             let mut steer_x = 0.0_f32;
             let mut steer_y = 0.0_f32;
             let mut max_speed = 76.0_f32;
@@ -1556,16 +1832,19 @@ impl Aquarium {
                     let next_scan = scan_cooldown - dt;
                     if next_scan <= 0.0 {
                         let mut best_target: Option<usize> = None;
-                        let mut best_d2 = 420.0_f32 * 420.0_f32;
+                        let mut best_d2 = 440.0_f32 * 440.0_f32;
                         for (fi, fish) in self.fishes.iter().enumerate() {
-                            if !fish.species.is_schooling() && fish.species != FishSpecies::Classic
+                            if fish.is_shiny
+                                || !self.tank_style.includes_species(fish.species)
+                                || (!fish.species.is_schooling()
+                                    && fish.species != FishSpecies::Classic)
                             {
                                 continue;
                             }
                             let dx = fish.x - pred.x;
                             let dy = fish.y - pred.y;
                             let d2 = dx * dx + dy * dy;
-                            if d2 < best_d2 && d2 > 55.0 * 55.0 {
+                            if d2 < best_d2 && d2 > 45.0 * 45.0 {
                                 best_d2 = d2;
                                 best_target = Some(fi);
                             }
@@ -1573,7 +1852,7 @@ impl Aquarium {
                         if let Some(target_idx) = best_target {
                             pred.state = PredatorState::Chase {
                                 target_idx,
-                                timer: self.rng.range_f32(2.8, 4.2),
+                                timer: self.rng.range_f32(3.2, 4.8),
                             };
                         } else {
                             pred.state = PredatorState::Patrol { scan_cooldown: 1.2 };
@@ -1586,31 +1865,47 @@ impl Aquarium {
                     }
                 }
                 PredatorState::Chase { target_idx, timer } => {
-                    max_speed = 158.0;
+                    max_speed = 178.0;
                     let next_timer = timer - dt;
                     if next_timer <= 0.0 || target_idx >= self.fishes.len() {
                         pred.state = PredatorState::Cooldown(self.rng.range_f32(5.5, 9.5));
                     } else {
                         let target = &self.fishes[target_idx];
-                        let dx = target.x - pred.x;
-                        let dy = target.y - pred.y;
-                        let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+                        let pred_len = (6.0 + pred.z * 7.0) * 10.5;
+                        let mouth_x = pred.x + pred.yaw.cos() * (pred_len * 0.40);
+                        let mouth_y = pred.y;
+                        let dx_mouth = target.x - mouth_x;
+                        let dy_mouth = target.y - mouth_y;
+                        let dist_mouth = (dx_mouth * dx_mouth + dy_mouth * dy_mouth).sqrt().max(1.0);
+                        let dz = (pred.z - target.z).abs();
 
-                        if dist < 44.0 {
-                            if burst_count + 3 <= burst_bubbles.len() {
-                                burst_bubbles[burst_count] = (target.x, target.y - 6.0);
-                                burst_bubbles[burst_count + 1] = (target.x + 12.0, target.y - 12.0);
-                                burst_bubbles[burst_count + 2] = (target.x - 10.0, target.y - 4.0);
-                                burst_count += 3;
-                            }
+                        let already_caught =
+                            caught_events.iter().any(|(ci, _, _, _, _)| *ci == target_idx);
+                        if !already_caught && !target.is_shiny && dist_mouth < 42.0 && dz < 0.30 {
+                            // Caught & eaten! Trigger jaws-snap animation, impact recoil, and bite effects
+                            caught_events.push((
+                                target_idx,
+                                target.x,
+                                target.y,
+                                target.z,
+                                target.species,
+                            ));
+                            pred.bite_timer = 0.72;
+                            pred.anim_frame = 0;
+                            pred.anim_timer = 0.0;
+                            pred.vx *= 0.45;
+                            pred.vy *= 0.45;
                             pred.preferred_y = self.rng.range_f32(safe_top, safe_bot);
-                            pred.state = PredatorState::Cooldown(self.rng.range_f32(6.0, 10.0));
+                            pred.state = PredatorState::Cooldown(self.rng.range_f32(7.0, 11.5));
                         } else {
+                            let dx = target.x - pred.x;
+                            let dy = target.y - pred.y;
+                            let dist = (dx * dx + dy * dy).sqrt().max(1.0);
                             let desired_vx = (dx / dist) * max_speed;
                             let desired_vy = (dy / dist) * max_speed;
-                            steer_x += (desired_vx - pred.vx) * 3.1;
-                            steer_y += (desired_vy - pred.vy) * 3.1;
-                            pred.preferred_z = target.z.clamp(0.28, 0.94);
+                            steer_x += (desired_vx - pred.vx) * 3.6;
+                            steer_y += (desired_vy - pred.vy) * 3.6;
+                            pred.preferred_z = target.z.clamp(0.24, 0.94);
                             pred.state = PredatorState::Chase {
                                 target_idx,
                                 timer: next_timer,
@@ -1707,12 +2002,24 @@ impl Aquarium {
             let pitch_alpha = 1.0 - (-6.0 * dt).exp();
             pred.pitch += (target_pitch - pred.pitch) * pitch_alpha;
 
-            let excited = pred.is_lunging() || pred.enraged_timer > 0.0;
-            let wave_rate = if excited { 7.6 } else { 3.6 };
+            let excited = pred.is_lunging() || pred.enraged_timer > 0.0 || pred.is_biting();
+            let wave_rate = if pred.is_biting() {
+                11.5
+            } else if excited {
+                7.6
+            } else {
+                3.6
+            };
             pred.swim_phase = (pred.swim_phase + dt * wave_rate) % TAU;
 
             pred.bob_phase += dt * 1.4;
-            let anim_rate = if excited { 5.0 } else { 2.4 };
+            let anim_rate = if pred.is_biting() {
+                10.5
+            } else if excited {
+                5.0
+            } else {
+                2.4
+            };
             pred.anim_timer += dt * anim_rate;
             if pred.anim_timer >= 1.0 {
                 pred.anim_timer -= 1.0;
@@ -1736,6 +2043,13 @@ impl Aquarium {
 
         for &(bx, by) in &burst_bubbles[..burst_count] {
             self.spawn_bubble(bx, by);
+        }
+
+        // Process caught fish in descending index order so removals never shift pending indices
+        caught_events.sort_by(|a, b| b.0.cmp(&a.0));
+        for (fish_idx, fx, fy, fz, species) in caught_events {
+            self.remove_fish_at(fish_idx);
+            self.trigger_shark_bite_effects(fx, fy, fz, species);
         }
     }
 
@@ -2452,8 +2766,16 @@ impl Aquarium {
                 let bob_y = pred.bob_phase.sin() * (3.0 + pred.z * 2.5);
                 let visual_right = pred.turn_visual >= 0.0;
                 let lines = pred.sprite_for_dir(visual_right);
-                let excited = pred.is_lunging() || pred.enraged_timer > 0.0;
-                let shark_colors = if excited {
+                let biting = pred.is_biting();
+                let excited = pred.is_lunging() || pred.enraged_timer > 0.0 || biting;
+                let shark_colors = if biting {
+                    SpeciesColors {
+                        body: (255, 92, 88),
+                        accent: (255, 224, 176),
+                        fin: (255, 58, 58),
+                        eye: (255, 255, 240),
+                    }
+                } else if excited {
                     SpeciesColors {
                         body: palette.predator_lunge,
                         accent: (255, 192, 160),
@@ -2469,7 +2791,13 @@ impl Aquarium {
                     }
                 };
                 let scale_factor = 0.65 + pred.z * 0.60;
-                let shark_amp = (if excited { 4.8 } else { 3.2 }) * scale_factor;
+                let shark_amp = (if biting {
+                    6.2
+                } else if excited {
+                    4.8
+                } else {
+                    3.2
+                }) * scale_factor;
 
                 emit_3d_spine_sprite(
                     lines,
@@ -2767,7 +3095,32 @@ impl Aquarium {
             );
         }
 
-        // Floating eat / growth / shiny popups (`*chomp*`, `*crunch*`, `gulp`, `*grown!*`, `*shiny!*`)
+        // Shark bite impact particles (crimson burst sparks, water shockwave splash, sinking fishbone)
+        for p in &self.bite_particles {
+            if p.x < vp.left - 48.0
+                || p.x > vp.right + 48.0
+                || p.y < vp.top - 32.0
+                || p.y > vp.bottom + 32.0
+            {
+                continue;
+            }
+            let progress = (p.age / p.max_age).clamp(0.0, 1.0);
+            let alpha = (((1.0 - progress).powf(1.25)) * 245.0) as u8;
+            if alpha > 10 {
+                let rgb = match p.kind {
+                    BiteParticleKind::Spark => palette.predator_lunge,
+                    BiteParticleKind::Splash => bubble_color,
+                    BiteParticleKind::Bone => (235, 244, 252),
+                };
+                let cw = cell_sizes[p.scale_idx].0;
+                let half_w = (p.glyph.chars().count() as f32 * cw) * 0.5;
+                let px = (p.x - ox - half_w).round() as i32;
+                let py = (p.y - oy).round() as i32;
+                emit(px, py, p.glyph, rgb, alpha, p.scale_idx);
+            }
+        }
+
+        // Floating eat / growth / shiny / shark-bite popups (`*chomp*`, `*crunch*`, `*CHOMP!*`, `*shiny!*`)
         for popup in &self.eat_popups {
             if let Some(fish_idx) = popup.follow_fish {
                 if self
@@ -2792,10 +3145,11 @@ impl Aquarium {
                 (((1.0 - progress) / 0.85).powf(1.3) * 245.0) as u8
             };
             if alpha > 8 {
+                let popup_color = popup.color_override.unwrap_or(food_color);
                 let half_w = (popup.text.chars().count() as f32 * mid_cw) * 0.5;
                 let px = (popup.x - ox - half_w).round() as i32;
                 let py = (popup.y - oy).round() as i32;
-                emit(px, py, popup.text, food_color, alpha, 2);
+                emit(px, py, popup.text, popup_color, alpha, 2);
             }
         }
 
@@ -3760,5 +4114,98 @@ mod tests {
             popup.x,
             fish.x
         );
+    }
+
+    #[test]
+    fn shark_catches_eats_prey_and_spawns_bite_effects_and_respawn() {
+        let mut aq = Aquarium::new(1280.0, 720.0, 9001);
+        let initial_count = aq.fishes.len();
+        let target_idx = aq
+            .fishes
+            .iter()
+            .position(|f| f.species == FishSpecies::Minnow && !f.is_shiny)
+            .expect("At least one non-shiny Minnow should exist");
+
+        // Position shark mouth right on top of the prey at matching 3D depth in Chase state
+        let (tx, ty, tz) = {
+            let f = &aq.fishes[target_idx];
+            (f.x, f.y, f.z)
+        };
+        let pred = &mut aq.predators[0];
+        pred.yaw = 0.0;
+        pred.facing_right = true;
+        pred.z = tz;
+        pred.preferred_z = tz;
+        let pred_len = (6.0 + pred.z * 7.0) * 10.5;
+        pred.x = tx - pred_len * 0.40;
+        pred.y = ty;
+        pred.state = PredatorState::Chase {
+            target_idx,
+            timer: 2.5,
+        };
+
+        aq.update(1.0 / 60.0);
+
+        assert_eq!(aq.fishes.len(), initial_count - 1, "Prey fish should be eaten and removed");
+        assert_eq!(aq.shark_meals_eaten, 1, "Shark meal counter should increment");
+        assert!(aq.predators[0].bite_timer > 0.5, "Shark should enter jaws-snap bite animation");
+        assert!(
+            aq.bite_particles.iter().any(|p| p.kind == BiteParticleKind::Spark)
+                && aq.bite_particles.iter().any(|p| p.kind == BiteParticleKind::Splash)
+                && aq.bite_particles.iter().any(|p| p.kind == BiteParticleKind::Bone),
+            "Shark bite should spawn sparks, water splash, and sinking fishbone particles"
+        );
+        assert!(
+            aq.eat_popups.iter().any(|p| p.color_override.is_some()),
+            "Shark bite should spawn a colored chomp popup"
+        );
+        assert_eq!(aq.respawn_queue.len(), 1, "Eaten fish should be queued for ecosystem respawn");
+
+        // Advance simulation past respawn timer (~12s) and verify population replenishes
+        for _ in 0..260 {
+            aq.update(0.05);
+        }
+        assert!(
+            aq.fishes.len() >= initial_count,
+            "Respawn queue should replenish eaten fish naturally"
+        );
+    }
+
+    #[test]
+    fn shark_does_not_eat_shiny_fish_or_hunt_in_zen_minimal() {
+        let mut aq = Aquarium::new(1280.0, 720.0, 9002);
+        let initial_count = aq.fishes.len();
+        let target_idx = aq
+            .fishes
+            .iter()
+            .position(|f| f.species == FishSpecies::Minnow)
+            .expect("Minnow exists");
+        aq.fishes[target_idx].is_shiny = true;
+        let (tx, ty, tz) = (
+            aq.fishes[target_idx].x,
+            aq.fishes[target_idx].y,
+            aq.fishes[target_idx].z,
+        );
+        let pred = &mut aq.predators[0];
+        pred.yaw = 0.0;
+        pred.z = tz;
+        let pred_len = (6.0 + pred.z * 7.0) * 10.5;
+        pred.x = tx - pred_len * 0.40;
+        pred.y = ty;
+        pred.state = PredatorState::Chase {
+            target_idx,
+            timer: 2.0,
+        };
+
+        aq.update(1.0 / 60.0);
+        assert_eq!(aq.fishes.len(), initial_count, "Shiny fish must be protected from shark");
+        assert_eq!(aq.shark_meals_eaten, 0);
+
+        // Now make it non-shiny, switch to ZenMinimal, and verify shark does not hunt/eat
+        aq.fishes[target_idx].is_shiny = false;
+        aq.set_tank_style(TankStyle::ZenMinimal);
+        aq.update(1.0 / 60.0);
+        assert_eq!(aq.fishes.len(), initial_count, "ZenMinimal must disable shark predation");
+        assert_eq!(aq.shark_meals_eaten, 0);
     }
 }
