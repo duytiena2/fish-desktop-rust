@@ -2,7 +2,7 @@
 //!
 //! Responsibilities:
 //! - Theme palettes (Matrix Green, Amber Terminal, Ocean Cyan)
-//! - Multi-line & single-line animated ASCII species (fish, jellyfish, seaweed, bubbles, food, alert whale)
+//! - Multi-line & single-line animated ASCII species (fish, jellyfish, bubbles, food, alert whale)
 //! - Smooth steering physics: wandering, soft boundary turnaround, sine-wave bobbing,
 //!   boids-inspired schooling/avoidance, and food-seeking/consumption
 //! - Zero-allocation draw emission via callback for minimal RAM & CPU overhead
@@ -13,9 +13,10 @@ use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
 
 pub use crate::species::Rgb;
+use crate::jellyfish::{JellyfishSteerContext, JellyfishVariant, MAX_TENTACLE_SEGMENTS};
 use crate::sharks::{SharkMode, SharkVariant};
 use crate::species::{classify_glyph_role, ColorRole, FishSpecies, SpeciesColors, SwimContext};
-use crate::wildlife::{BottomCrab, Plankton};
+use crate::wildlife::Plankton;
 
 /// Visual color theme selectable from the system tray menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,9 +48,9 @@ pub enum DayNightMode {
 /// Visual density preset selectable from the system tray menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TankStyle {
-    /// Complete reef ecosystem (schools, showcase fish, shark, jellyfish, crab, kelp clusters).
+    /// Complete reef ecosystem (schools, showcase fish, shark, jellyfish, translucent bubbles).
     FullEcosystem,
-    /// Calm minimal mode featuring flowing silk-ribbon fish schools + Betta & Koi, sparse kelp, translucent bubbles.
+    /// Calm minimal mode featuring flowing silk-ribbon fish schools + Betta & Koi, translucent bubbles.
     ZenMinimal,
 }
 
@@ -165,13 +166,10 @@ pub enum AlertMood {
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub jellyfish: Rgb,
-    pub seaweed: Rgb,
-    pub seaweed_tip: Rgb,
     pub bubble: Rgb,
     pub food: Rgb,
     pub predator: Rgb,
     pub predator_lunge: Rgb,
-    pub crab: Rgb,
     pub plankton: Rgb,
     pub whale: Rgb,
     pub whale_wave: Rgb,
@@ -187,13 +185,10 @@ impl Theme {
         match self {
             Theme::MatrixGreen => ThemePalette {
                 jellyfish: (140, 255, 96),
-                seaweed: (0, 170, 58),
-                seaweed_tip: (64, 232, 118),
                 bubble: (176, 255, 208),
                 food: (212, 255, 102),
                 predator: (182, 255, 198),
                 predator_lunge: (230, 255, 140),
-                crab: (132, 255, 118),
                 plankton: (96, 224, 138),
                 whale: (128, 255, 178),
                 whale_wave: (0, 196, 86),
@@ -205,13 +200,10 @@ impl Theme {
             },
             Theme::AmberTerminal => ThemePalette {
                 jellyfish: (255, 198, 112),
-                seaweed: (196, 118, 12),
-                seaweed_tip: (242, 166, 40),
                 bubble: (255, 232, 178),
                 food: (255, 244, 164),
                 predator: (255, 128, 56),
                 predator_lunge: (255, 86, 48),
-                crab: (255, 142, 48),
                 plankton: (238, 196, 112),
                 whale: (255, 206, 84),
                 whale_wave: (214, 134, 24),
@@ -223,13 +215,10 @@ impl Theme {
             },
             Theme::OceanCyan => ThemePalette {
                 jellyfish: (224, 140, 255),
-                seaweed: (24, 204, 152),
-                seaweed_tip: (96, 244, 196),
                 bubble: (208, 248, 255),
                 food: (255, 214, 92),
                 predator: (174, 212, 242),
                 predator_lunge: (255, 104, 104),
-                crab: (255, 122, 86),
                 plankton: (146, 232, 255),
                 whale: (132, 232, 255),
                 whale_wave: (38, 186, 232),
@@ -435,9 +424,23 @@ impl Predator {
         self.bite_timer > 0.0
     }
 
-    /// Physical spine length (px) matching the 35-column 7-line Asciiquarium shark silhouette.
+    /// Physical spine length (px) matching the compact 24-column 5-line shark silhouette
+    /// capped at mid font scale (`0..=2`) so it looks sleek and proportional alongside smaller reef fish.
     pub fn body_length(&self) -> f32 {
-        (6.0 + self.z * 7.0) * 26.5 * self.variant.profile().length_scale
+        (5.5 + self.z * 2.8) * 22.5 * self.variant.profile().length_scale
+    }
+
+    /// Exact rendered world-space center of the serrated jaws (`/VVV\` + `\^^^/`, rows 5-6).
+    pub fn mouth_pos(&self) -> (f32, f32) {
+        let len = self.body_length();
+        let mouth_x = self.x + self.yaw.cos() * (len * 0.42);
+        let bob_y = self.bob_phase.sin() * (3.0 + self.z * 2.5);
+        let approx_ch = 9.0 + self.z * 9.0;
+        let scale_factor = (0.58 + self.z * 0.52)
+            * self.variant.profile().length_scale.clamp(0.88, 1.16);
+        let pitch_y = 0.84 * self.pitch * (8.5 * scale_factor);
+        let mouth_y = self.y + bob_y + 2.35 * approx_ch + pitch_y;
+        (mouth_x, mouth_y)
     }
 
     fn sprite_for_dir(&self, visual_right: bool) -> &'static [&'static str] {
@@ -451,24 +454,28 @@ impl Predator {
     }
 }
 
-/// Pulsing, drifting ASCII jellyfish.
+/// Pulsing, drifting 3D bioluminescent ASCII jellyfish with trailing physics tentacles.
 #[derive(Debug, Clone)]
 pub struct Jellyfish {
+    pub variant: JellyfishVariant,
     pub x: f32,
     pub y: f32,
+    pub z: f32,
+    pub preferred_y: f32,
+    pub preferred_z: f32,
     pub vx: f32,
     pub vy: f32,
+    pub vz: f32,
+    pub tilt: f32,
+    pub target_tilt: f32,
+    pub tilt_timer: f32,
+    pub pause_timer: f32,
     pub pulse_phase: f32,
     pub pulse_freq: f32,
     pub drift_phase: f32,
-}
-
-impl Jellyfish {
-    const FRAMES: [&'static [&'static str]; 3] = [
-        &[" .--.", "(    )", " /||\\", " \\  /"],
-        &[" .==.", "( oo )", " ||||", " /  \\"],
-        &[" .--.", "(    )", " \\||/", " /  \\"],
-    ];
+    pub ripple_timer: f32,
+    pub trail_x: [f32; MAX_TENTACLE_SEGMENTS],
+    pub trail_y: [f32; MAX_TENTACLE_SEGMENTS],
 }
 
 /// Screen-space work-area rectangle of one display contributing to the shared aquarium tank.
@@ -488,18 +495,6 @@ impl ViewportRect {
     pub fn height(self) -> f32 {
         (self.bottom - self.top).max(240.0)
     }
-}
-
-/// Bottom-anchored swaying seaweed stalk.
-#[derive(Debug, Clone)]
-pub struct Seaweed {
-    pub x: f32,
-    pub base_y: f32,
-    pub segments: usize,
-    pub phase: f32,
-    pub freq: f32,
-    pub double_strand: bool,
-    pub depth_layer: u8,
 }
 
 /// Rising water bubble (`·`, `°`, `◦`, `○`).
@@ -647,8 +642,7 @@ pub struct Aquarium {
     predator_enabled: bool,
     shark_mode: SharkMode,
     jellyfishes: Vec<Jellyfish>,
-    seaweeds: Vec<Seaweed>,
-    crabs: Vec<BottomCrab>,
+    jellyfish_enabled: bool,
     planktons: Vec<Plankton>,
     bubbles: Vec<Bubble>,
     foods: Vec<FoodPellet>,
@@ -711,8 +705,7 @@ impl Aquarium {
             predator_enabled: true,
             shark_mode: SharkMode::Mixed,
             jellyfishes: Vec::with_capacity(6),
-            seaweeds: Vec::with_capacity(32),
-            crabs: Vec::with_capacity(6),
+            jellyfish_enabled: true,
             planktons: Vec::with_capacity(32),
             bubbles: Vec::with_capacity(48),
             foods: Vec::with_capacity(32),
@@ -759,12 +752,27 @@ impl Aquarium {
             pred.preferred_y = pred.preferred_y.clamp(vt + 64.0, (vb - 110.0).max(vt + 80.0));
         }
         for jelly in &mut self.jellyfishes {
+            let old_x = jelly.x;
+            let old_y = jelly.y;
             jelly.x = jelly.x.clamp(wl + 48.0, wr - 64.0);
             let (vt, vb) = vertical_bounds_in(&self.viewports, jelly.x);
-            jelly.y = jelly.y.clamp(vt + 56.0, (vb - 140.0).max(vt + 80.0));
+            let min_y = vt + 52.0;
+            let max_y = (vb - 140.0).max(min_y + 80.0);
+            jelly.y = jelly.y.clamp(min_y, max_y);
+            jelly.preferred_y = jelly.preferred_y.clamp(min_y, max_y);
+            let dx = jelly.x - old_x;
+            let dy = jelly.y - old_y;
+            if dx.abs() > 1.0 || dy.abs() > 1.0 {
+                for k in 0..MAX_TENTACLE_SEGMENTS {
+                    jelly.trail_x[k] = jelly.x;
+                    jelly.trail_y[k] = jelly.y + (k as f32) * 8.0;
+                }
+            }
         }
-        self.rebuild_seaweeds();
-        self.rebuild_wildlife();
+        if self.jellyfish_enabled && self.jellyfishes.is_empty() {
+            self.populate_jellyfishes();
+        }
+        self.rebuild_planktons();
         self.sync_population_to_tank_size();
     }
 
@@ -813,28 +821,10 @@ impl Aquarium {
             for (species, start_z) in layered_species {
                 self.spawn_fish_in_viewport_z(vp, species, Some(start_z));
             }
+        }
 
-            // 2 jellyfish per monitor (capped at 4 total)
-            if self.jellyfishes.len() < 4 {
-                for j in 0..2 {
-                    if self.jellyfishes.len() >= 4 {
-                        break;
-                    }
-                    let x = vp.left
-                        + vp.width() * (0.24 + 0.50 * j as f32)
-                        + self.rng.range_f32(-50.0, 50.0);
-                    let y = vp.top + self.rng.range_f32(vp.height() * 0.18, vp.height() * 0.55);
-                    self.jellyfishes.push(Jellyfish {
-                        x,
-                        y,
-                        vx: self.rng.range_f32(-12.0, 12.0),
-                        vy: 0.0,
-                        pulse_phase: self.rng.range_f32(0.0, TAU),
-                        pulse_freq: self.rng.range_f32(1.4, 2.0),
-                        drift_phase: self.rng.range_f32(0.0, TAU),
-                    });
-                }
-            }
+        if self.jellyfish_enabled {
+            self.populate_jellyfishes();
         }
 
         if self.predator_enabled {
@@ -848,8 +838,87 @@ impl Aquarium {
             }
         }
 
-        self.rebuild_seaweeds();
-        self.rebuild_wildlife();
+        self.rebuild_planktons();
+    }
+
+    fn populate_jellyfishes(&mut self) {
+        self.jellyfishes.clear();
+        let mon_count = self.viewports.len().max(1);
+        let variant_start = self.rng.range_usize(0, JellyfishVariant::ALL.len());
+        let mut spawned = 0usize;
+
+        for vp_idx in 0..mon_count {
+            let vp = self.viewports[vp_idx];
+            for j in 0..2 {
+                if self.jellyfishes.len() >= 4 {
+                    return;
+                }
+                let variant =
+                    JellyfishVariant::ALL[(variant_start + spawned) % JellyfishVariant::ALL.len()];
+                let jprof = variant.profile();
+                let x = (vp.left
+                    + vp.width() * (0.24 + 0.50 * j as f32)
+                    + self.rng.range_f32(-50.0, 50.0))
+                .clamp(vp.left + 48.0, (vp.right - 64.0).max(vp.left + 56.0));
+                let min_y = vp.top + 52.0;
+                let max_y = (vp.bottom - 140.0).max(min_y + 80.0);
+                let band_h = (max_y - min_y).max(40.0);
+                let band_top = min_y + band_h * jprof.depth_band.0;
+                let band_bot = (min_y + band_h * jprof.depth_band.1).max(band_top + 32.0);
+                let y = self.rng.range_f32(band_top, band_bot);
+                let preferred_y = self.rng.range_f32(band_top, band_bot);
+                let z = self
+                    .rng
+                    .range_f32(jprof.preferred_z_range.0, jprof.preferred_z_range.1);
+                let init_tilt = self
+                    .rng
+                    .range_f32(-jprof.max_tilt * 0.65, jprof.max_tilt * 0.65);
+                let mut trail_x = [x; MAX_TENTACLE_SEGMENTS];
+                let mut trail_y = [y; MAX_TENTACLE_SEGMENTS];
+                let seg_gap = 6.5 + z * 3.5;
+                for k in 1..MAX_TENTACLE_SEGMENTS {
+                    trail_x[k] = x;
+                    trail_y[k] = y + (k as f32) * seg_gap;
+                }
+                self.jellyfishes.push(Jellyfish {
+                    variant,
+                    x,
+                    y,
+                    z,
+                    preferred_y,
+                    preferred_z: z,
+                    vx: self.rng.range_f32(-10.0, 10.0),
+                    vy: self.rng.range_f32(-4.0, 6.0),
+                    vz: 0.0,
+                    tilt: init_tilt,
+                    target_tilt: init_tilt,
+                    tilt_timer: self
+                        .rng
+                        .range_f32(jprof.wander_interval.0, jprof.wander_interval.1),
+                    pause_timer: 0.0,
+                    pulse_phase: self.rng.range_f32(0.0, TAU),
+                    pulse_freq: self
+                        .rng
+                        .range_f32(jprof.pulse_freq_range.0, jprof.pulse_freq_range.1),
+                    drift_phase: self.rng.range_f32(0.0, TAU),
+                    ripple_timer: 0.0,
+                    trail_x,
+                    trail_y,
+                });
+                spawned += 1;
+            }
+        }
+    }
+
+    pub fn set_jellyfish_enabled(&mut self, enabled: bool) {
+        self.jellyfish_enabled = enabled;
+        if enabled {
+            if self.jellyfishes.is_empty() {
+                self.populate_jellyfishes();
+            }
+        } else {
+            self.jellyfishes.clear();
+        }
     }
 
     fn sync_population_to_tank_size(&mut self) {
@@ -969,7 +1038,7 @@ impl Aquarium {
         let (vt, vb) = self.vertical_bounds_at(x);
         let y = self.rng.range_f32(vt + 90.0, (vb - 160.0).max(vt + 120.0));
         let init_yaw = if facing_right { 0.0_f32 } else { PI };
-        let seg_len = ((6.0 + 0.55 * 7.0) * 26.5 * sprof.length_scale) / 9.0;
+        let seg_len = ((5.5 + 0.55 * 2.8) * 22.5 * sprof.length_scale) / 9.0;
         let mut spine_x = [x; 10];
         for k in 1..10 {
             spine_x[k] = x - dir * seg_len * (k as f32);
@@ -1075,72 +1144,9 @@ impl Aquarium {
         }
     }
 
-    fn rebuild_seaweeds(&mut self) {
-        self.seaweeds.clear();
-        // Organic seabed layout: 3 spaced kelp clusters per monitor with wide open water gaps
-        // between them instead of an evenly spaced "fence" across the taskbar.
-        const CLUSTERS: [(f32, usize); 3] = [(0.17, 3), (0.60, 3), (0.87, 2)];
-
-        for &vp in &self.viewports {
-            let base_y = vp.bottom - 6.0;
-            let vw = vp.width();
-            for (c_idx, &(center_ratio, stalks)) in CLUSTERS.iter().enumerate() {
-                let cluster_center = vp.left + vw * center_ratio;
-                let spread = (vw * 0.032).clamp(24.0, 56.0);
-                for s in 0..stalks {
-                    let offset_norm = if stalks <= 1 {
-                        0.0
-                    } else {
-                        (s as f32 / (stalks - 1) as f32) * 2.0 - 1.0
-                    };
-                    let jitter = self.rng.range_f32(-10.0, 10.0);
-                    let x = (cluster_center + offset_norm * spread + jitter)
-                        .clamp(vp.left + 28.0, vp.right - 48.0);
-                    // Mix depth tiers inside each cluster (background, mid, and occasional foreground)
-                    let depth_layer = match (c_idx + s) % 4 {
-                        0 => 0u8,
-                        3 => 2u8,
-                        _ => 1u8,
-                    };
-                    let segments = match depth_layer {
-                        0 => self.rng.range_usize(4, 7),
-                        1 => self.rng.range_usize(5, 8),
-                        _ => self.rng.range_usize(4, 6),
-                    };
-                    self.seaweeds.push(Seaweed {
-                        x,
-                        base_y,
-                        segments,
-                        phase: self.rng.range_f32(0.0, TAU),
-                        freq: self.rng.range_f32(1.05, 1.95),
-                        double_strand: depth_layer == 1 && s == 1 && (self.rng.next_u64() & 1 == 0),
-                        depth_layer,
-                    });
-                }
-            }
-        }
-    }
-
-    fn rebuild_wildlife(&mut self) {
-        self.crabs.clear();
+    fn rebuild_planktons(&mut self) {
         self.planktons.clear();
         for &vp in &self.viewports {
-            // Keep one charming bottom crab per monitor so the taskbar stays uncluttered
-            let ratio = self.rng.range_f32(0.38, 0.62);
-            let x = (vp.left + vp.width() * ratio).clamp(vp.left + 80.0, vp.right - 100.0);
-            let dir = if (self.rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
-            self.crabs.push(BottomCrab {
-                x,
-                base_y: vp.bottom - 10.0,
-                vx: dir * self.rng.range_f32(18.0, 30.0),
-                min_x: vp.left + 48.0,
-                max_x: (vp.right - 96.0).max(vp.left + 80.0),
-                state_timer: self.rng.range_f32(2.0, 6.0),
-                paused: false,
-                anim_timer: 0.0,
-                anim_frame: 0,
-            });
-
             // Lightweight ambient plankton motes showing gentle ocean current
             let mote_count = ((vp.width() / 120.0) as usize).clamp(8, 18);
             for _ in 0..mote_count {
@@ -1582,7 +1588,6 @@ impl Aquarium {
         self.update_predators(dt);
         self.update_fishes(dt);
         self.update_jellyfishes(dt);
-        self.update_crabs(dt);
         self.update_planktons(dt);
         self.update_whales(dt);
         self.update_bubbles(dt);
@@ -1591,41 +1596,6 @@ impl Aquarium {
         self.update_respawn_queue(dt);
         self.update_pomodoro(dt);
         self.try_launch_pending_alerts();
-    }
-
-    fn update_crabs(&mut self, dt: f32) {
-        for crab in &mut self.crabs {
-            crab.state_timer -= dt;
-            if crab.state_timer <= 0.0 {
-                if crab.paused {
-                    crab.paused = false;
-                    let dir = if self.rng.next_f32() < 0.5 { 1.0 } else { -1.0 };
-                    crab.vx = dir * self.rng.range_f32(18.0, 32.0);
-                    crab.state_timer = self.rng.range_f32(2.5, 6.5);
-                } else {
-                    crab.paused = true;
-                    crab.state_timer = self.rng.range_f32(1.4, 3.6);
-                }
-            }
-
-            if !crab.paused {
-                crab.x += crab.vx * dt;
-                if crab.x < crab.min_x {
-                    crab.x = crab.min_x;
-                    crab.vx = crab.vx.abs();
-                } else if crab.x > crab.max_x {
-                    crab.x = crab.max_x;
-                    crab.vx = -crab.vx.abs();
-                }
-            }
-
-            let anim_rate = if crab.paused { 2.2 } else { 5.2 };
-            crab.anim_timer += dt * anim_rate;
-            if crab.anim_timer >= 1.0 {
-                crab.anim_timer -= 1.0;
-                crab.anim_frame ^= 1;
-            }
-        }
     }
 
     fn update_planktons(&mut self, dt: f32) {
@@ -2075,21 +2045,24 @@ impl Aquarium {
                         // Never hunt or snap around a protected shiny fish
                         pred.state = PredatorState::Patrol { scan_cooldown: 1.2 };
                     } else {
-                        let pred_len = pred.body_length();
-                        let mouth_x = pred.x + pred.yaw.cos() * (pred_len * 0.42);
-                        let mouth_y = pred.y + 8.0;
+                        let (mouth_x, mouth_y) = pred.mouth_pos();
+                        // Tight elliptical jaws hitbox scaled to the compact 5-line `/VVV\` mouth
+                        let hit_rx = (13.0 + pred.z * 9.5) * sprof.length_scale;
+                        let hit_ry = (10.0 + pred.z * 7.5) * sprof.length_scale;
+                        let can_snap = pred.turn_visual.abs() > 0.25;
 
-                        // Check primary prey first, then allow opportunistic bite on valid prey directly in jaws
+                        // Check primary prey first, then allow opportunistic bite only if directly inside jaws
                         let mut bite_hit: Option<(usize, f32, f32, f32, FishSpecies)> = None;
                         let target = &self.fishes[target_idx];
                         let dx_mouth = target.x - mouth_x;
                         let dy_mouth = target.y - mouth_y;
                         let dist_mouth = (dx_mouth * dx_mouth + dy_mouth * dy_mouth).sqrt().max(1.0);
                         let dz_target = (pred.z - target.z).abs();
+                        let in_jaws = (dx_mouth / hit_rx).powi(2) + (dy_mouth / hit_ry).powi(2) <= 1.0;
 
                         let primary_already_caught =
                             caught_events.iter().any(|(ci, _, _, _, _)| *ci == target_idx);
-                        if !primary_already_caught && dist_mouth < 46.0 && dz_target < 0.34 {
+                        if can_snap && !primary_already_caught && in_jaws && dz_target < 0.28 {
                             bite_hit = Some((
                                 target_idx,
                                 target.x,
@@ -2097,7 +2070,9 @@ impl Aquarium {
                                 target.z,
                                 target.species,
                             ));
-                        } else {
+                        } else if can_snap {
+                            let opp_rx = hit_rx * 0.82;
+                            let opp_ry = hit_ry * 0.82;
                             for (fi, fish) in self.fishes.iter().enumerate() {
                                 if fi == target_idx
                                     || fish.is_shiny
@@ -2110,8 +2085,9 @@ impl Aquarium {
                                 }
                                 let fdx = fish.x - mouth_x;
                                 let fdy = fish.y - mouth_y;
-                                let fd2 = fdx * fdx + fdy * fdy;
-                                if fd2 < 26.0 * 26.0 && (pred.z - fish.z).abs() < 0.25 {
+                                let opp_in_jaws =
+                                    (fdx / opp_rx).powi(2) + (fdy / opp_ry).powi(2) <= 1.0;
+                                if opp_in_jaws && (pred.z - fish.z).abs() < 0.24 {
                                     bite_hit = Some((fi, fish.x, fish.y, fish.z, fish.species));
                                     break;
                                 }
@@ -2138,14 +2114,14 @@ impl Aquarium {
                             if dist_mouth < 175.0 {
                                 max_speed = sprof.burst_speed;
                             }
-                            // Predictive intercept aiming ahead of the fleeing prey
+                            // Predictive intercept aiming the JAWS (not body center) onto the fleeing prey
                             let lead_t = (dist_mouth / 210.0).clamp(0.05, 0.45);
                             let aim_x = (target.x + target.vx * lead_t)
                                 .clamp(wl + 32.0, wr - 32.0);
                             let aim_y = (target.y + target.vy * lead_t)
                                 .clamp(cur_top + 32.0, (cur_bot - 72.0).max(cur_top + 48.0));
-                            let dx = aim_x - pred.x;
-                            let dy = aim_y - pred.y;
+                            let dx = aim_x - mouth_x;
+                            let dy = aim_y - mouth_y;
                             let dist = (dx * dx + dy * dy).sqrt().max(1.0);
                             let desired_vx = (dx / dist) * max_speed;
                             let desired_vy = (dy / dist) * max_speed;
@@ -2261,7 +2237,7 @@ impl Aquarium {
             let pitch_alpha = 1.0 - (-6.0 * dt).exp();
             pred.pitch += (target_pitch - pred.pitch) * pitch_alpha;
 
-            let wave_rate = (1.7 + speed_now * 0.030).clamp(2.2, 9.2)
+            let wave_rate = (2.6 + speed_now * 0.032).clamp(3.2, 10.5)
                 + if pred.is_biting() { 3.5 } else { 0.0 };
             pred.swim_phase = (pred.swim_phase + dt * wave_rate) % TAU;
 
@@ -2638,6 +2614,33 @@ impl Aquarium {
                 }
             }
 
+            // 2a-bis. Gentle avoidance around jellyfish tentacles for smaller reef species
+            if !is_zen
+                && self.jellyfish_enabled
+                && !fleeing
+                && !chasing_food
+                && matches!(
+                    fspecies,
+                    FishSpecies::Minnow | FishSpecies::StarTetra | FishSpecies::Classic
+                )
+            {
+                for jelly in &self.jellyfishes {
+                    if (fz - jelly.z).abs() >= 0.24 {
+                        continue;
+                    }
+                    let avoid_r = jelly.variant.profile().sting_avoid_radius;
+                    let dx = fx - jelly.x;
+                    let dy = fy - (jelly.y + 24.0);
+                    let d2 = dx * dx + dy * dy;
+                    if d2 > 4.0 && d2 < avoid_r * avoid_r {
+                        let dist = d2.sqrt();
+                        let strength = (avoid_r - dist) / avoid_r;
+                        steer_x += (dx / dist) * 85.0 * strength;
+                        steer_y += (dy / dist) * 65.0 * strength;
+                    }
+                }
+            }
+
             // 2b. Species-specific steering personality hook (hovering, darting, reef weaving, etc.)
             let ctx = SwimContext {
                 time: self.time,
@@ -2848,42 +2851,306 @@ impl Aquarium {
     }
 
     fn update_jellyfishes(&mut self, dt: f32) {
+        if !self.jellyfish_enabled {
+            return;
+        }
         let wl = self.world_left;
         let wr = self.world_right;
         let time = self.time;
+        let lighting = DayLighting::for_hour(self.day_night_mode, self.local_hour);
+        let desktop_cursor = if self.cursor_interact {
+            self.desktop_cursor
+        } else {
+            None
+        };
 
         for idx in 0..self.jellyfishes.len() {
             let jx = self.jellyfishes[idx].x;
+            let jy = self.jellyfishes[idx].y;
+            let jz = self.jellyfishes[idx].z;
+            let jvariant = self.jellyfishes[idx].variant;
+            let jprof = jvariant.profile();
             let (vt, vb) = self.vertical_bounds_at(jx);
-            let min_y = vt + 64.0;
-            let max_y = (vb - 150.0).max(min_y + 80.0);
+            let min_y = vt + 52.0;
+            let max_y = (vb - 140.0).max(min_y + 80.0);
+            let band_h = (max_y - min_y).max(40.0);
+            let band_top = min_y + band_h * jprof.depth_band.0;
+            let band_bot = (min_y + band_h * jprof.depth_band.1).max(band_top + 40.0);
+
+            // External gentle current nudge from desktop cursor, nearby sharks, & approaching fish
+            let mut ext_ax = 0.0_f32;
+            let mut ext_ay = 0.0_f32;
+            let mut ext_az = 0.0_f32;
+            let mut triggered_ripple = false;
+            let mut evade_urgency = 0.0_f32;
+
+            if let Some((cx, cy)) = desktop_cursor {
+                let dx = jx - cx;
+                let dy = jy - cy;
+                let d2 = dx * dx + dy * dy;
+                if jprof.cursor_response < 0.0 {
+                    if d2 > 4.0 && d2 < 135.0 * 135.0 {
+                        let dist = d2.sqrt();
+                        let strength = ((135.0 - dist) / 135.0) * (-jprof.cursor_response);
+                        ext_ax += (dx / dist) * 68.0 * strength;
+                        ext_ay += (dy / dist) * 52.0 * strength;
+                        ext_az -= 0.18 * strength;
+                        triggered_ripple = true;
+                    }
+                } else if jprof.cursor_response > 0.0 {
+                    if d2 > 4.0 && d2 < 55.0 * 55.0 {
+                        // Gentle personal-space push if cursor sits right on top of the bell
+                        let dist = d2.sqrt();
+                        let strength = (55.0 - dist) / 55.0;
+                        ext_ax += (dx / dist) * 42.0 * strength;
+                        ext_ay += (dy / dist) * 32.0 * strength;
+                        triggered_ripple = true;
+                    } else if (55.0 * 55.0..175.0 * 175.0).contains(&d2) {
+                        // Curious CrystalJelly glides softly toward nearby cursor & shines
+                        let dist = d2.sqrt();
+                        let strength = ((175.0 - dist) / 120.0).clamp(0.25, 1.0) * jprof.cursor_response;
+                        ext_ax += (-dx / dist) * 82.0 * strength;
+                        ext_ay += (-dy / dist) * 62.0 * strength;
+                        ext_az += 0.14 * strength;
+                        triggered_ripple = true;
+                    }
+                }
+            }
+
+            for pred in &self.predators {
+                if (pred.z - jz).abs() >= 0.30 {
+                    continue;
+                }
+                let dx = jx - pred.x;
+                let dy = jy - pred.y;
+                let d2 = dx * dx + dy * dy;
+                if d2 > 4.0 && d2 < 125.0 * 125.0 {
+                    let dist = d2.sqrt();
+                    let strength = (125.0 - dist) / 125.0;
+                    ext_ax += (dx / dist) * 62.0 * strength;
+                    ext_ay += (dy / dist) * 46.0 * strength;
+                    let z_push = if jz >= pred.z { 0.16 } else { -0.16 };
+                    ext_az += z_push * strength;
+                    triggered_ripple = true;
+                    evade_urgency = evade_urgency.max(strength);
+                }
+            }
+
+            // Startle/wake evasion when large showcase fish or fast-darting fish approach closely
+            for fish in &self.fishes {
+                let dz = jz - fish.z;
+                if dz.abs() >= 0.24 {
+                    continue;
+                }
+                let is_large_fish = matches!(
+                    fish.species,
+                    FishSpecies::FancyKoi
+                        | FishSpecies::Angelfish
+                        | FishSpecies::ReefTang
+                        | FishSpecies::Betta
+                );
+                let fish_spd = (fish.vx * fish.vx + fish.vy * fish.vy).sqrt();
+                if !is_large_fish && fish_spd < 68.0 {
+                    continue;
+                }
+                let detect_r = if is_large_fish { 95.0 } else { 68.0 };
+                let dx = jx - fish.x;
+                let dy = jy - fish.y;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= 4.0 || d2 >= detect_r * detect_r {
+                    continue;
+                }
+                let dist = d2.sqrt();
+                let nx = dx / dist;
+                let ny = dy / dist;
+                let closing_speed = fish.vx * nx + fish.vy * ny;
+                if closing_speed < -12.0 && dist > detect_r * 0.55 {
+                    continue;
+                }
+                let prox = (detect_r - dist) / detect_r;
+                let speed_factor = (fish_spd / 90.0).clamp(0.55, 1.45);
+                let approach_bonus = if closing_speed > 10.0 { 1.25 } else { 1.0 };
+                let size_weight = if is_large_fish { 1.0 } else { 0.72 };
+                let strength =
+                    (prox * speed_factor * approach_bonus * size_weight).clamp(0.0, 1.0);
+                if strength <= 0.0 {
+                    continue;
+                }
+                ext_ax += nx * 175.0 * strength;
+                ext_ay += ny * 135.0 * strength - 18.0 * strength;
+                let z_push = if dz >= 0.0 { 0.14 } else { -0.14 };
+                ext_az += z_push * strength;
+                triggered_ripple = true;
+                evade_urgency = evade_urgency.max(strength);
+            }
+
+            // Pick wandering tilt, vertical depth band target, 3D Z & float pause outside mutable borrow
+            let mut new_wander: Option<(f32, f32, f32, Option<f32>, Option<f32>)> = None;
+            if self.jellyfishes[idx].tilt_timer - dt <= 0.0 {
+                let mut tilt_choice = self.rng.range_f32(-jprof.max_tilt, jprof.max_tilt);
+                if jx < wl + 140.0 {
+                    tilt_choice = tilt_choice.abs().max((jprof.max_tilt * 0.45).max(0.16));
+                } else if jx > wr - 140.0 {
+                    tilt_choice = -tilt_choice.abs().max((jprof.max_tilt * 0.45).max(0.16));
+                }
+                let next_pref_y = self.rng.range_f32(band_top, band_bot);
+                let next_timer = self
+                    .rng
+                    .range_f32(jprof.wander_interval.0, jprof.wander_interval.1);
+                let next_z = if self.rng.next_f32() < jprof.z_wander_chance {
+                    Some(
+                        self.rng
+                            .range_f32(jprof.preferred_z_range.0, jprof.preferred_z_range.1),
+                    )
+                } else {
+                    None
+                };
+                let next_pause = if self.rng.next_f32() < jprof.pause_chance {
+                    Some(self.rng.range_f32(1.4, 3.2))
+                } else {
+                    None
+                };
+                new_wander = Some((tilt_choice, next_pref_y, next_timer, next_z, next_pause));
+            }
 
             let jelly = &mut self.jellyfishes[idx];
-            jelly.pulse_phase = (jelly.pulse_phase + dt * jelly.pulse_freq) % TAU;
-            let pulse = jelly.pulse_phase.sin();
-            let target_vy = if pulse > 0.25 { -24.0 * pulse } else { 11.0 };
-            jelly.vy += (target_vy - jelly.vy) * 2.5 * dt;
+            if triggered_ripple {
+                let ripple_dur = if evade_urgency > 0.0 || jprof.cursor_response <= 0.0 {
+                    1.1
+                } else {
+                    0.6
+                };
+                jelly.ripple_timer = jelly.ripple_timer.max(ripple_dur);
+                jelly.pause_timer = 0.0;
+                if ext_ax.abs() > 8.0 {
+                    jelly.target_tilt =
+                        (ext_ax * 0.012).clamp(-jprof.max_tilt.max(0.35), jprof.max_tilt.max(0.35));
+                }
+            } else {
+                jelly.ripple_timer = (jelly.ripple_timer - dt).max(0.0);
+                jelly.pause_timer = (jelly.pause_timer - dt).max(0.0);
+            }
 
-            let current_x = (time * 0.45 + jelly.drift_phase).sin() * 14.0;
-            jelly.vx += (current_x - jelly.vx) * 0.9 * dt;
+            jelly.tilt_timer -= dt;
+            if let Some((tilt_choice, next_pref_y, next_timer, next_z, next_pause)) = new_wander {
+                jelly.target_tilt = tilt_choice;
+                jelly.preferred_y = next_pref_y;
+                jelly.tilt_timer = next_timer;
+                if let Some(pz) = next_z {
+                    jelly.preferred_z = pz;
+                }
+                if let Some(pt) = next_pause {
+                    jelly.pause_timer = pt;
+                }
+            }
+            jelly.tilt += (jelly.target_tilt - jelly.tilt) * (1.8 * dt).min(1.0);
+
+            let pausing = jelly.pause_timer > 0.0 && !triggered_ripple;
+            let burst_ratio = (jelly.ripple_timer / 1.1).clamp(0.0, 1.0).max(evade_urgency);
+            let ripple_boost = 1.0 + 0.65 * burst_ratio;
+            jelly.pulse_phase =
+                (jelly.pulse_phase + dt * jelly.pulse_freq * lighting.speed_mult * ripple_boost)
+                    % TAU;
+            let raw_pulse = (jelly.pulse_phase.sin() - 0.15).max(0.0);
+            let pulse_power = if pausing { raw_pulse * 0.18 } else { raw_pulse };
+
+            // Pulse-and-glide propulsion aligned with bell dome tilt + species custom steering
+            let mut ax = ext_ax;
+            let mut ay = ext_ay;
+            if pulse_power > 0.0 {
+                let thrust_boost = 1.0 + 0.65 * burst_ratio;
+                ax += jelly.tilt.sin() * jprof.pulse_thrust * pulse_power * 2.1 * thrust_boost;
+                ay += -jelly.tilt.cos() * jprof.pulse_thrust * pulse_power * 2.3 * thrust_boost;
+            } else {
+                // Gentle gravity settle & subtle ocean current drift during bell relaxation
+                let relax_blend = 1.0 - 0.75 * burst_ratio;
+                let current_vx = (time * 0.35 + jelly.drift_phase).sin() * jprof.drift_amp;
+                ax += (current_vx - jelly.vx) * 1.1 * relax_blend;
+                ay += (jprof.sink_speed - jelly.vy) * 1.4 * relax_blend;
+            }
+
+            let steer_ctx = JellyfishSteerContext {
+                time,
+                x: jelly.x,
+                y: jelly.y,
+                z: jelly.z,
+                vx: jelly.vx,
+                vy: jelly.vy,
+                preferred_y: jelly.preferred_y,
+                tilt: jelly.tilt,
+                pulse_phase: jelly.pulse_phase,
+                drift_phase: jelly.drift_phase,
+                pausing,
+            };
+            let (custom_ax, custom_ay) = jvariant.custom_steer(&steer_ctx);
+            ax += custom_ax;
+            ay += custom_ay;
+
+            // Soft boundary steering keeps jellyfish gracefully in open water
+            let left_bound = wl + 64.0;
+            let right_bound = (wr - 84.0).max(left_bound + 40.0);
+            if jelly.x < left_bound {
+                ax += ((left_bound - jelly.x) / 40.0).clamp(0.4, 2.0) * 32.0;
+                jelly.target_tilt = jelly.target_tilt.abs().max(0.24);
+            } else if jelly.x > right_bound {
+                ax -= ((jelly.x - right_bound) / 40.0).clamp(0.4, 2.0) * 32.0;
+                jelly.target_tilt = -jelly.target_tilt.abs().max(0.24);
+            }
+
+            if jelly.y < min_y + 24.0 {
+                ay += ((min_y + 24.0 - jelly.y) / 36.0).clamp(0.3, 1.8) * 34.0;
+            } else if jelly.y > max_y - 28.0 {
+                ay -= ((jelly.y - (max_y - 28.0)) / 42.0).clamp(0.3, 1.8) * 42.0;
+            }
+
+            // Species-tuned water drag and max speed keep each jellyfish feeling unique
+            let drag = (-jprof.water_drag * dt).exp();
+            jelly.vx = (jelly.vx + ax * dt) * drag;
+            jelly.vy = (jelly.vy + ay * dt) * drag;
+
+            let speed_sq = jelly.vx * jelly.vx + jelly.vy * jelly.vy;
+            let max_spd = jprof.max_speed * (1.0 + 0.55 * burst_ratio);
+            if speed_sq > max_spd * max_spd {
+                let s = max_spd / speed_sq.sqrt();
+                jelly.vx *= s;
+                jelly.vy *= s;
+            }
 
             jelly.x += jelly.vx * dt;
             jelly.y += jelly.vy * dt;
 
-            if jelly.x < wl + 48.0 {
-                jelly.x = wl + 48.0;
-                jelly.vx = jelly.vx.abs().max(8.0);
-            } else if jelly.x > wr - 96.0 {
-                jelly.x = wr - 96.0;
-                jelly.vx = -jelly.vx.abs().max(8.0);
+            // Smooth 3D Z drift between background & mid-foreground planes
+            let target_vz = ((jelly.preferred_z - jelly.z + ext_az) * 0.55).clamp(-0.14, 0.14);
+            jelly.vz += (target_vz - jelly.vz) * (1.8 * dt).min(1.0);
+            jelly.z = (jelly.z + jelly.vz * dt).clamp(0.06, 0.84);
+
+            // Hard safety bounds
+            if jelly.x < wl + 44.0 {
+                jelly.x = wl + 44.0;
+                jelly.vx = jelly.vx.abs().max(6.0);
+            } else if jelly.x > wr - 64.0 {
+                jelly.x = wr - 64.0;
+                jelly.vx = -jelly.vx.abs().max(6.0);
             }
 
             if jelly.y < min_y {
                 jelly.y = min_y;
-                jelly.vy = 14.0;
+                jelly.vy = jelly.vy.max(8.0);
             } else if jelly.y > max_y {
                 jelly.y = max_y;
-                jelly.vy = -22.0;
+                jelly.vy = jelly.vy.min(-14.0);
+            }
+
+            // Update 6-segment trailing tentacle physics chain (head -> trailing tips)
+            jelly.trail_x[0] = jelly.x;
+            jelly.trail_y[0] = jelly.y;
+            let seg_gap = 6.5 + jelly.z * 3.5;
+            for k in 1..MAX_TENTACLE_SEGMENTS {
+                let target_x = jelly.trail_x[k - 1] - jelly.tilt.sin() * (seg_gap * 0.25);
+                let target_y = jelly.trail_y[k - 1] + seg_gap;
+                let follow = ((7.5 - k as f32 * 0.65).clamp(3.0, 7.5) * dt).min(1.0);
+                jelly.trail_x[k] += (target_x - jelly.trail_x[k]) * follow;
+                jelly.trail_y[k] += (target_y - jelly.trail_y[k]) * follow;
             }
         }
     }
@@ -2925,11 +3192,13 @@ impl Aquarium {
         if self.ambient_bubble_timer <= 0.0 {
             let rate = (1.0 / self.viewports.len().max(1) as f32).clamp(0.35, 1.0);
             self.ambient_bubble_timer = self.rng.range_f32(0.7 * rate, 1.9 * rate);
-            if !self.seaweeds.is_empty() {
-                let idx = self.rng.range_usize(0, self.seaweeds.len());
-                let sw = &self.seaweeds[idx];
-                let bx = sw.x + self.rng.range_f32(-6.0, 10.0);
-                let by = sw.base_y - 42.0;
+            if !self.viewports.is_empty() {
+                let idx = self.rng.range_usize(0, self.viewports.len());
+                let vp = self.viewports[idx];
+                let bx = self
+                    .rng
+                    .range_f32(vp.left + 32.0, (vp.right - 32.0).max(vp.left + 40.0));
+                let by = vp.bottom - 18.0;
                 self.spawn_bubble(bx, by);
             }
         }
@@ -2968,62 +3237,144 @@ impl Aquarium {
         let (mid_cw, mid_ch) = cell_sizes[2];
         let is_zen = self.tank_style == TankStyle::ZenMinimal;
 
-        let emit_seaweed_layer = |layer: u8, emit: &mut F| {
-            let (scale_idx, z_val, alpha_main, alpha_sub) = match layer {
-                0 => (0usize, 0.08_f32, 112u8, 86u8),
-                1 => (2usize, 0.50_f32, 192u8, 152u8),
-                _ => (4usize, 0.96_f32, 240u8, 200u8),
-            };
-            let (cw, ch) = cell_sizes[scale_idx];
-            let sw_main = apply_depth_haze_z(lighting.apply(palette.seaweed, false), haze_rgb, z_val);
-            let sw_tip =
-                apply_depth_haze_z(lighting.apply(palette.seaweed_tip, false), haze_rgb, z_val);
-
-            for (sw_idx, sw) in self.seaweeds.iter().enumerate() {
-                if (is_zen && (sw_idx % 3 != 0))
-                    || sw.depth_layer != layer
-                    || sw.x < vp.left - 48.0
-                    || sw.x > vp.right + 48.0
+        let emit_jellyfishes_on_plane = |plane: usize, emit: &mut F| {
+            if is_zen || !self.jellyfish_enabled {
+                return;
+            }
+            let mut utf8_jelly = [0u8; 4];
+            for jelly in &self.jellyfishes {
+                let plane_idx = z_to_scale_idx(jelly.z).min(4);
+                if plane_idx != plane
+                    || jelly.x < vp.left - margin_cull
+                    || jelly.x > vp.right + margin_cull
                 {
                     continue;
                 }
-                for seg in 0..sw.segments {
-                    let phase = self.time * sw.freq + sw.phase + (seg as f32) * 0.58;
-                    let sway = phase.sin();
-                    let glyph = if seg + 1 == sw.segments {
-                        if sway > 0.35 {
-                            "/"
-                        } else if sway < -0.35 {
-                            "\\"
+                let char_scale = match plane_idx {
+                    0 => 0usize,
+                    1 | 2 => 1usize,
+                    _ => 2usize,
+                };
+                let (cw, ch) = cell_sizes[char_scale];
+                let pulse_sin = jelly.pulse_phase.sin();
+                let pulse_state = if pulse_sin > 0.32 {
+                    2u8
+                } else if pulse_sin > -0.20 {
+                    1u8
+                } else {
+                    0u8
+                };
+                let bell_lines = jelly.variant.bell_sprite(pulse_state);
+                let jcolors = jelly.variant.colors(theme_idx, palette.jellyfish);
+                let ripple_flash = jelly.ripple_timer > 0.0;
+                let outer_rgb = apply_depth_haze_z(
+                    lighting.apply(
+                        if ripple_flash {
+                            jcolors.spark
                         } else {
-                            "~"
+                            jcolors.bell_outer
+                        },
+                        false,
+                    ),
+                    haze_rgb,
+                    jelly.z,
+                );
+                let core_rgb = apply_depth_haze_z(
+                    lighting.apply(
+                        if ripple_flash {
+                            jcolors.spark
+                        } else {
+                            jcolors.bell_core
+                        },
+                        true,
+                    ),
+                    haze_rgb,
+                    jelly.z,
+                );
+                let tentacle_rgb = apply_depth_haze_z(
+                    lighting.apply(jcolors.tentacle, false),
+                    haze_rgb,
+                    jelly.z,
+                );
+                let spark_rgb =
+                    apply_depth_haze_z(lighting.apply(jcolors.spark, true), haze_rgb, jelly.z);
+
+                let bell_alpha = (118.0 + jelly.z * 130.0).clamp(112.0, 248.0) as u8;
+                let sin_t = jelly.tilt.sin();
+                let cos_t = jelly.tilt.cos();
+
+                // 1. Render tilted 2-line bell dome centered around `(jelly.x, jelly.y)`
+                for (row, &line) in bell_lines.iter().enumerate() {
+                    let dy_row = (row as f32 - 0.5) * ch;
+                    for (col, ch_glyph) in line.chars().enumerate() {
+                        if ch_glyph == ' ' {
+                            continue;
                         }
-                    } else if sway > 0.25 {
-                        ")"
-                    } else if sway < -0.25 {
-                        "("
-                    } else {
-                        "|"
-                    };
+                        let dx_col = (col as f32 - 3.0) * cw;
+                        let rx = dx_col * cos_t - dy_row * sin_t;
+                        let ry = dx_col * sin_t + dy_row * cos_t;
+                        let px = (jelly.x - ox + rx).round() as i32;
+                        let py = (jelly.y - oy + ry).round() as i32;
+                        let is_core = matches!(ch_glyph, '°' | 'o' | '◉' | '✦' | '·');
+                        let rgb = if is_core { core_rgb } else { outer_rgb };
+                        let g = ch_glyph.encode_utf8(&mut utf8_jelly);
+                        emit(px, py, g, rgb, bell_alpha, char_scale);
+                    }
+                }
 
-                    let sway_scale = match layer {
-                        0 => 0.95,
-                        1 => 1.45,
-                        _ => 2.0,
-                    };
-                    let px = (sw.x - ox + sway * (seg as f32) * sway_scale).round() as i32;
-                    let py = (sw.base_y - oy - ((seg + 1) as f32) * ch).round() as i32;
-                    let color = if seg + 2 >= sw.segments {
-                        sw_tip
-                    } else {
-                        sw_main
-                    };
-                    emit(px, py, glyph, color, alpha_main, scale_idx);
+                // 2. Render 60 FPS trailing physics tentacles with per-strand wave phase
+                let jprof = jelly.variant.profile();
+                let tc = jprof.tentacle_count.max(1);
+                let segs = jprof.tentacle_segments.min(MAX_TENTACLE_SEGMENTS);
+                let depth_scale = 0.68 + jelly.z * 0.45;
+                let base_y_off = ch * 1.15;
 
-                    if !is_zen && sw.double_strand && seg + 1 < sw.segments {
-                        let glyph2 = if sway > 0.0 { "(" } else { ")" };
-                        let px2 = px + (cw * 0.92).round() as i32;
-                        emit(px2, py + 2, glyph2, sw_main, alpha_sub, scale_idx);
+                for t_idx in 0..tc {
+                    let strand_off = (t_idx as f32 - (tc as f32 - 1.0) * 0.5)
+                        * jprof.tentacle_spacing
+                        * depth_scale;
+                    let mut prev_x = jelly.trail_x[0] + strand_off * cos_t;
+                    for seg in 1..segs {
+                        let seg_frac = seg as f32 / (segs.max(2) - 1) as f32;
+                        let wave = (self.time * jprof.tentacle_wave_freq
+                            + jelly.drift_phase
+                            + t_idx as f32 * 1.15
+                            - seg as f32 * 0.72)
+                            .sin()
+                            * (jprof.tentacle_wave_amp + seg as f32 * 0.85)
+                            * depth_scale;
+                        let cur_x = jelly.trail_x[seg] + strand_off * 0.85 + wave;
+                        let cur_y = jelly.trail_y[seg] + base_y_off;
+                        let dx_seg = cur_x - prev_x;
+                        let is_tip = seg + 1 == segs;
+                        let (glyph, rgb) = if is_tip {
+                            if jelly.variant == JellyfishVariant::AbyssalComb
+                                && (lighting.night_glow > 0.3 || ripple_flash)
+                            {
+                                ("✦", spark_rgb)
+                            } else {
+                                ("·", if ripple_flash { spark_rgb } else { tentacle_rgb })
+                            }
+                        } else if dx_seg > 2.2 {
+                            ("\\", tentacle_rgb)
+                        } else if dx_seg < -2.2 {
+                            ("/", tentacle_rgb)
+                        } else if (seg + t_idx) % 2 == 0 {
+                            ("|", tentacle_rgb)
+                        } else {
+                            ("~", tentacle_rgb)
+                        };
+                        let seg_alpha = ((bell_alpha as f32) * (0.86 - seg_frac * 0.42))
+                            .clamp(48.0, 220.0) as u8;
+                        emit(
+                            (cur_x - ox).round() as i32,
+                            (cur_y - oy).round() as i32,
+                            glyph,
+                            rgb,
+                            seg_alpha,
+                            char_scale,
+                        );
+                        prev_x = cur_x;
                     }
                 }
             }
@@ -3052,14 +3403,14 @@ impl Aquarium {
                     biting,
                     excited,
                 );
-                let scale_factor = (0.65 + pred.z * 0.60)
+                let scale_factor = (0.58 + pred.z * 0.52)
                     * pred.variant.profile().length_scale.clamp(0.88, 1.16);
                 let shark_amp = (if biting {
-                    5.2
+                    12.0
                 } else if excited {
-                    4.0
+                    10.0
                 } else {
-                    2.5
+                    7.2
                 }) * scale_factor;
 
                 emit_3d_spine_sprite(
@@ -3075,9 +3426,9 @@ impl Aquarium {
                     &pred.spine_y,
                     &pred.spine_z,
                     shark_amp,
-                    0.50,
-                    2.25,
-                    10.0 * scale_factor,
+                    0.82,
+                    1.60,
+                    6.5 * scale_factor,
                     shark_colors,
                     lighting,
                     haze_rgb,
@@ -3105,39 +3456,7 @@ impl Aquarium {
             emit((mote.x - ox).round() as i32, (mote.y - oy).round() as i32, "·", color, alpha, 0);
         }
 
-        emit_seaweed_layer(0, &mut emit);
-
-        let jelly_far_color = apply_depth_haze_z(lighting.apply(palette.jellyfish, true), haze_rgb, 0.12);
-        let jelly_mid_color = lighting.apply(palette.jellyfish, true);
-        if !is_zen {
-            for (j_idx, jelly) in self.jellyfishes.iter().enumerate() {
-                if (j_idx & 1) != 0 || jelly.x < vp.left - margin_cull || jelly.x > vp.right + margin_cull {
-                    continue;
-                }
-                let frame_idx = if jelly.pulse_phase < 1.6 {
-                    1
-                } else if jelly.pulse_phase < 3.9 {
-                    2
-                } else {
-                    0
-                };
-                let lines = Jellyfish::FRAMES[frame_idx];
-                let base_x = (jelly.x - ox).round() as i32;
-                let base_y = (jelly.y - oy).round() as i32;
-                let (_, far_ch) = cell_sizes[0];
-                for (row, &line) in lines.iter().enumerate() {
-                    let alpha = if row < 2 { 130 } else { 100 };
-                    emit(
-                        base_x,
-                        base_y + (row as f32 * far_ch).round() as i32,
-                        line,
-                        jelly_far_color,
-                        alpha,
-                        0,
-                    );
-                }
-            }
-        }
+        emit_jellyfishes_on_plane(0, &mut emit);
 
         for fish in &self.fishes {
             if !self.tank_style.includes_species(fish.species)
@@ -3152,6 +3471,8 @@ impl Aquarium {
         emit_predators_on_plane(0, &mut emit);
 
         // ==================== PLANE 1: MID-FAR (13px) ====================
+        emit_jellyfishes_on_plane(1, &mut emit);
+
         for fish in &self.fishes {
             if !self.tank_style.includes_species(fish.species)
                 || z_to_scale_idx(fish.z) != 1
@@ -3186,64 +3507,7 @@ impl Aquarium {
             emit((mote.x - ox).round() as i32, (mote.y - oy).round() as i32, glyph, color, alpha, 2);
         }
 
-        emit_seaweed_layer(1, &mut emit);
-
-        // Bottom-dwelling crabs walking along the taskbar edge
-        if !is_zen {
-            let crab_body = lighting.apply(palette.crab, false);
-            let crab_eye = lighting.apply((255, 252, 232), true);
-            let mut utf8_crab = [0u8; 4];
-            for crab in &self.crabs {
-                if crab.x < vp.left - 80.0 || crab.x > vp.right + 80.0 {
-                    continue;
-                }
-                let lines = crab.sprite();
-                let bx = (crab.x - ox).round() as i32;
-                let by = (crab.base_y - oy - mid_ch * 2.0).round() as i32;
-                for (row, &line) in lines.iter().enumerate() {
-                    let py = by + (row as f32 * mid_ch).round() as i32;
-                    for (col, ch) in line.chars().enumerate() {
-                        if ch == ' ' {
-                            continue;
-                        }
-                        let px = bx + (col as f32 * mid_cw).round() as i32;
-                        let c = if ch == '◉' { crab_eye } else { crab_body };
-                        let g = ch.encode_utf8(&mut utf8_crab);
-                        emit(px, py, g, c, 240, 2);
-                    }
-                }
-            }
-        }
-
-        // Mid-plane jellyfish
-        if !is_zen {
-            for (j_idx, jelly) in self.jellyfishes.iter().enumerate() {
-                if (j_idx & 1) == 0 || jelly.x < vp.left - margin_cull || jelly.x > vp.right + margin_cull {
-                    continue;
-                }
-                let frame_idx = if jelly.pulse_phase < 1.6 {
-                    1
-                } else if jelly.pulse_phase < 3.9 {
-                    2
-                } else {
-                    0
-                };
-                let lines = Jellyfish::FRAMES[frame_idx];
-                let base_x = (jelly.x - ox).round() as i32;
-                let base_y = (jelly.y - oy).round() as i32;
-                for (row, &line) in lines.iter().enumerate() {
-                    let alpha = if row < 2 { 215 } else { 175 };
-                    emit(
-                        base_x,
-                        base_y + (row as f32 * mid_ch).round() as i32,
-                        line,
-                        jelly_mid_color,
-                        alpha,
-                        2,
-                    );
-                }
-            }
-        }
+        emit_jellyfishes_on_plane(2, &mut emit);
 
         for fish in &self.fishes {
             if !self.tank_style.includes_species(fish.species)
@@ -3259,6 +3523,8 @@ impl Aquarium {
         emit_predators_on_plane(2, &mut emit);
 
         // ==================== PLANE 3: MID-NEAR (19px) ====================
+        emit_jellyfishes_on_plane(3, &mut emit);
+
         for fish in &self.fishes {
             if !self.tank_style.includes_species(fish.species)
                 || z_to_scale_idx(fish.z) != 3
@@ -3272,8 +3538,7 @@ impl Aquarium {
         emit_predators_on_plane(3, &mut emit);
 
         // ==================== PLANE 4: CLOSEST FOREGROUND GLASS (23px) ====================
-        emit_seaweed_layer(2, &mut emit);
-
+        emit_jellyfishes_on_plane(4, &mut emit);
         for mote in &self.planktons {
             if (is_zen && !mote.bright)
                 || mote.depth_layer < 2
@@ -3753,7 +4018,13 @@ fn emit_3d_spine_sprite<F>(
         .clamp(0.0, 1.0);
 
         let (sx, sy, sz, tx, tz) = sample_spine_3d(spine_x, spine_y, spine_z, s);
-        let char_scale = z_to_scale_idx(sz);
+        // Compact 5-line predators step down one font tier and cap at mid scale (2)
+        // so they stay sleek & proportional alongside smaller 1..3-line reef fish.
+        let char_scale = if row_count >= 5 {
+            z_to_scale_idx(sz).saturating_sub(1).min(2)
+        } else {
+            z_to_scale_idx(sz)
+        };
         let (char_cw, char_ch) = cell_sizes[char_scale];
         let char_alpha = (112.0 + sz * 143.0).clamp(112.0, 255.0) as u8;
 
@@ -3785,9 +4056,18 @@ fn emit_3d_spine_sprite<F>(
             } else {
                 0.0
             };
-            let wave_val =
-                (swim_phase - s * wave_cycles * TAU - fin_lag).sin() * wave_amp * wave_env;
-            let wave_x = nx * wave_val * 0.92;
+            let wave_sin = (swim_phase - s * wave_cycles * TAU - fin_lag).sin();
+            let wave_val = wave_sin * wave_amp * wave_env;
+            // Subtle 3D lateral tail foreshortening for tall shark silhouettes: as the tail sweeps
+            // left/right across the Z-axis, the caudal fin gently compresses forward in X like real 3D perspective.
+            let tail_foreshorten_x = if row_count >= 5 && s > 0.64 {
+                let tail_t = ((s - 0.64) / 0.36).clamp(0.0, 1.0);
+                let forward_sign = if visual_right { 1.0 } else { -1.0 };
+                forward_sign * wave_sin.abs() * wave_amp * 0.34 * tail_t * tx.abs()
+            } else {
+                0.0
+            };
+            let wave_x = nx * wave_val * 0.92 + tail_foreshorten_x;
             let wave_y = wave_val * (0.68 * tx.abs() + 0.25);
 
             let px = (sx - ox + wave_x - char_cw * 0.5).round() as i32;
@@ -4035,7 +4315,6 @@ mod tests {
         assert!(dusk.tint.0 > dusk.tint.2);
 
         let mut aq = Aquarium::new(1600.0, 900.0, 2027);
-        assert!(!aq.crabs.is_empty(), "Should spawn bottom-dwelling crabs");
         assert!(!aq.planktons.is_empty(), "Should spawn drifting plankton");
 
         // Place desktop cursor near a shy Minnow and verify pushback steering
@@ -4259,8 +4538,12 @@ mod tests {
             bottom: 1080.0,
         };
         let mut aq = Aquarium::new_with_viewports(vec![vp], 999);
-        assert_eq!(aq.crabs.len(), 1, "Each monitor should have exactly 1 bottom crab");
-        assert_eq!(aq.seaweeds.len(), 8, "Each monitor should have 3 organic kelp clusters (8 stalks)");
+
+        // Ambient bubbles should still rise from the bottom edge without seaweed
+        for _ in 0..90 {
+            aq.update(1.0 / 30.0);
+        }
+        assert!(!aq.bubbles.is_empty(), "Ambient bubbles should still spawn along viewport bottom");
 
         // Spawn an aged bubble to verify thin circle glyph & soft translucent alpha
         aq.bubbles.push(Bubble {
@@ -4409,11 +4692,12 @@ mod tests {
         let pred = &mut aq.predators[0];
         pred.yaw = 0.0;
         pred.facing_right = true;
+        pred.turn_visual = 1.0;
         pred.z = tz;
         pred.preferred_z = tz;
-        let pred_len = pred.body_length();
-        pred.x = tx - pred_len * 0.42;
-        pred.y = ty - 8.0;
+        let (mx, my) = pred.mouth_pos();
+        pred.x += tx - mx;
+        pred.y += ty - my;
         pred.state = PredatorState::Chase {
             target_idx,
             timer: 2.5,
@@ -4436,7 +4720,8 @@ mod tests {
         );
         assert_eq!(aq.respawn_queue.len(), 1, "Eaten fish should be queued for ecosystem respawn");
 
-        // Advance simulation past respawn timer (~12s) and verify population replenishes
+        // Disable further predation while advancing past the respawn timer (~12s) so the check is deterministic
+        aq.set_predator_enabled(false);
         for _ in 0..260 {
             aq.update(0.05);
         }
@@ -4463,10 +4748,11 @@ mod tests {
         );
         let pred = &mut aq.predators[0];
         pred.yaw = 0.0;
+        pred.turn_visual = 1.0;
         pred.z = tz;
-        let pred_len = pred.body_length();
-        pred.x = tx - pred_len * 0.42;
-        pred.y = ty - 8.0;
+        let (mx, my) = pred.mouth_pos();
+        pred.x += tx - mx;
+        pred.y += ty - my;
         pred.state = PredatorState::Chase {
             target_idx,
             timer: 2.0,
@@ -4546,11 +4832,12 @@ mod tests {
         if let PredatorState::Chase { target_idx: tidx, .. } = aq.predators[0].state {
             let (fx, fy, fz) = (aq.fishes[tidx].x, aq.fishes[tidx].y, aq.fishes[tidx].z);
             let pred = &mut aq.predators[0];
-            let pred_len = pred.body_length();
-            pred.x = fx - pred_len * 0.42 - 80.0;
-            pred.y = fy - 8.0;
             pred.z = fz;
             pred.yaw = 0.0;
+            pred.turn_visual = 1.0;
+            let (mx, my) = pred.mouth_pos();
+            pred.x += (fx - 80.0) - mx;
+            pred.y += fy - my;
         }
         aq.update(1.0 / 60.0);
         assert!(
@@ -4558,16 +4845,34 @@ mod tests {
             "Shark should open jaws when closing into strike range"
         );
 
-        // Close in to bite distance and verify hunger drops after eating
+        // Prey touching dorsal fin / top of head (~45px above jaws) must NOT be eaten yet
+        if let PredatorState::Chase { target_idx: tidx, .. } = aq.predators[0].state {
+            let (fx, fy, fz) = (aq.fishes[tidx].x, aq.fishes[tidx].y, aq.fishes[tidx].z);
+            let pred = &mut aq.predators[0];
+            pred.z = fz;
+            pred.yaw = 0.0;
+            pred.turn_visual = 1.0;
+            let (mx, my) = pred.mouth_pos();
+            pred.x += fx - mx;
+            pred.y += (fy + 45.0) - my; // jaws are 45px below prey -> head/fin touches prey, not mouth
+        }
+        aq.update(1.0 / 60.0);
+        assert_eq!(
+            aq.shark_meals_eaten, 0,
+            "Prey touching shark head or dorsal fin must not be eaten before reaching the jaws"
+        );
+
+        // Close in so the actual jaws contact the prey and verify hunger drops after eating
         let hunger_before = aq.predators[0].hunger;
         if let PredatorState::Chase { target_idx: tidx, .. } = aq.predators[0].state {
             let (fx, fy, fz) = (aq.fishes[tidx].x, aq.fishes[tidx].y, aq.fishes[tidx].z);
             let pred = &mut aq.predators[0];
-            let pred_len = pred.body_length();
-            pred.x = fx - pred_len * 0.42;
-            pred.y = fy - 8.0;
             pred.z = fz;
             pred.yaw = 0.0;
+            pred.turn_visual = 1.0;
+            let (mx, my) = pred.mouth_pos();
+            pred.x += fx - mx;
+            pred.y += fy - my;
         }
         aq.update(1.0 / 60.0);
         assert_eq!(aq.shark_meals_eaten, 1, "Shark should eat the prey");
@@ -4578,7 +4883,7 @@ mod tests {
     }
 
     #[test]
-    fn all_shark_variants_have_7_line_sprites_and_mode_controls_work() {
+    fn all_shark_variants_have_5_line_sprites_and_mode_controls_work() {
         for &variant in &SharkVariant::ALL {
             for visual_right in [true, false] {
                 for (lunging, jaws_open, biting) in [
@@ -4591,10 +4896,19 @@ mod tests {
                         let lines = variant.sprite(visual_right, lunging, jaws_open, biting, frame);
                         assert_eq!(
                             lines.len(),
-                            7,
-                            "Shark {:?} sprite should keep the classic 7-line anatomy",
+                            5,
+                            "Shark {:?} sprite should keep the compact 5-line anatomy",
                             variant
                         );
+                        for (row_idx, line) in lines.iter().enumerate() {
+                            assert_eq!(
+                                line.chars().count(),
+                                24,
+                                "Shark {:?} row {} should be exactly 24 columns wide",
+                                variant,
+                                row_idx
+                            );
+                        }
                     }
                 }
             }
@@ -4613,6 +4927,367 @@ mod tests {
         assert_ne!(
             aq.predators[0].variant, aq.predators[1].variant,
             "Mixed mode should pick distinct shark variants when adding extra sharks"
+        );
+    }
+
+    #[test]
+    fn all_jellyfish_variants_have_valid_bells_and_palettes() {
+        let default_ocean = Theme::OceanCyan.palette().jellyfish;
+        let mut ocean_outers = Vec::new();
+
+        for &variant in &JellyfishVariant::ALL {
+            let prof = variant.profile();
+            assert!((3..=4).contains(&prof.tentacle_count));
+            assert!((4..=MAX_TENTACLE_SEGMENTS).contains(&prof.tentacle_segments));
+            assert!(prof.pulse_freq_range.0 > 0.5 && prof.pulse_freq_range.1 > prof.pulse_freq_range.0);
+
+            for state in 0..=2u8 {
+                let bell = variant.bell_sprite(state);
+                assert_eq!(bell.len(), 2);
+                for (r, row) in bell.iter().enumerate() {
+                    assert_eq!(
+                        row.chars().count(),
+                        7,
+                        "Jellyfish {:?} state {} row {} should be strictly 7 characters wide",
+                        variant,
+                        state,
+                        r
+                    );
+                }
+            }
+
+            let c_ocean = variant.colors(Theme::OceanCyan.index(), default_ocean);
+            assert_ne!(c_ocean.bell_outer, c_ocean.bell_core);
+            ocean_outers.push(c_ocean.bell_outer);
+
+            let c_matrix = variant.colors(Theme::MatrixGreen.index(), Theme::MatrixGreen.palette().jellyfish);
+            let c_amber = variant.colors(Theme::AmberTerminal.index(), Theme::AmberTerminal.palette().jellyfish);
+            assert_ne!(c_matrix.bell_outer, c_amber.bell_outer);
+        }
+
+        for i in 0..ocean_outers.len() {
+            for j in (i + 1)..ocean_outers.len() {
+                assert_ne!(
+                    ocean_outers[i], ocean_outers[j],
+                    "Each jellyfish variant should have a distinct OceanCyan outer color"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jellyfish_pulse_glide_3d_drift_tentacle_trail_and_interactions() {
+        let mut aq = Aquarium::new(1600.0, 900.0, 4242);
+        aq.set_predator_enabled(false);
+        assert_eq!(aq.jellyfishes.len(), 2);
+        assert_ne!(
+            aq.jellyfishes[0].variant, aq.jellyfishes[1].variant,
+            "Spawned jellyfish should cycle across distinct variants"
+        );
+
+        let j = &mut aq.jellyfishes[0];
+        j.x = 620.0;
+        j.y = 420.0;
+        j.z = 0.25;
+        j.preferred_z = 0.72;
+        j.tilt = 0.35;
+        j.target_tilt = 0.35;
+        j.pulse_phase = 1.4;
+        for k in 0..MAX_TENTACLE_SEGMENTS {
+            j.trail_x[k] = 620.0;
+            j.trail_y[k] = 420.0 + (k as f32) * 7.0;
+        }
+        let start_x = j.x;
+        let start_y = j.y;
+        let start_z = j.z;
+
+        for _ in 0..45 {
+            aq.update(1.0 / 60.0);
+        }
+
+        let j_after = &aq.jellyfishes[0];
+        assert!(j_after.x.is_finite() && j_after.y.is_finite() && j_after.z.is_finite());
+        assert!(
+            (j_after.x - start_x).abs() > 0.5 || (j_after.y - start_y).abs() > 0.5,
+            "Jellyfish should glide smoothly in 2D during pulse-and-glide"
+        );
+        assert!(
+            j_after.z > start_z,
+            "Jellyfish should drift smoothly toward preferred_z in 3D"
+        );
+        assert!(
+            j_after.trail_y[MAX_TENTACLE_SEGMENTS - 1] > j_after.y,
+            "Trailing tentacle segments should follow below the bell"
+        );
+
+        // Cursor proximity triggers ripple luminescence and gentle push
+        let cursor_target = (j_after.x - 45.0, j_after.y);
+        aq.set_desktop_cursor(Some(cursor_target));
+        aq.update(1.0 / 30.0);
+        assert!(
+            aq.jellyfishes[0].ripple_timer > 0.5,
+            "Nearby cursor should trigger jellyfish bioluminescent ripple"
+        );
+
+        // Small schooling fish gently steers away from jellyfish sting radius (isolated from flockmates)
+        aq.set_desktop_cursor(None);
+        let jx = aq.jellyfishes[0].x;
+        let jy = aq.jellyfishes[0].y;
+        let jz = aq.jellyfishes[0].z;
+        let minnow_idx = aq
+            .fishes
+            .iter()
+            .position(|f| f.species == FishSpecies::Minnow)
+            .expect("Minnow exists");
+        for (fi, f) in aq.fishes.iter_mut().enumerate() {
+            if fi != minnow_idx {
+                f.x = 1520.0;
+                f.y = 140.0;
+            }
+        }
+        aq.jellyfishes[1].x = 1520.0;
+        aq.jellyfishes[1].y = 140.0;
+        aq.fishes[minnow_idx].x = jx + 22.0;
+        aq.fishes[minnow_idx].y = jy + 24.0;
+        aq.fishes[minnow_idx].z = jz;
+        aq.fishes[minnow_idx].vx = 0.0;
+        aq.fishes[minnow_idx].vy = 0.0;
+        aq.fishes[minnow_idx].preferred_dir_x = 1.0;
+        aq.update(1.0 / 30.0);
+        assert!(
+            aq.fishes[minnow_idx].vx > 0.0,
+            "Small fish near jellyfish tentacles should gently veer away"
+        );
+
+        // Toggle jellyfish off and back on
+        aq.set_jellyfish_enabled(false);
+        assert!(aq.jellyfishes.is_empty());
+        aq.set_jellyfish_enabled(true);
+        assert_eq!(aq.jellyfishes.len(), 2);
+
+        // Verify per-variant movement profiles & cursor reactions differ
+        let p_crystal = JellyfishVariant::CrystalJelly.profile();
+        let p_abyssal = JellyfishVariant::AbyssalComb.profile();
+        assert!(p_crystal.max_speed > p_abyssal.max_speed);
+        assert!(p_crystal.max_tilt > p_abyssal.max_tilt);
+        assert!(p_crystal.cursor_response > 0.0 && p_abyssal.cursor_response < 0.0);
+        assert!(p_abyssal.depth_band.0 > JellyfishVariant::MoonJelly.profile().depth_band.0);
+
+        let steer_ctx = JellyfishSteerContext {
+            time: 1.7,
+            x: 500.0,
+            y: 400.0,
+            z: 0.4,
+            vx: 6.0,
+            vy: 4.0,
+            preferred_y: 380.0,
+            tilt: 0.25,
+            pulse_phase: 1.2,
+            drift_phase: 0.4,
+            pausing: false,
+        };
+        let s_moon = JellyfishVariant::MoonJelly.custom_steer(&steer_ctx);
+        let s_crystal = JellyfishVariant::CrystalJelly.custom_steer(&steer_ctx);
+        assert!(s_moon.0.is_finite() && s_crystal.0.is_finite());
+        assert_ne!(s_moon, s_crystal);
+
+        // CrystalJelly glides curiously toward cursor at ~110px while AbyssalComb drifts away
+        aq.jellyfishes[0].variant = JellyfishVariant::CrystalJelly;
+        aq.jellyfishes[0].x = 500.0;
+        aq.jellyfishes[0].y = 400.0;
+        aq.jellyfishes[0].vx = 0.0;
+        aq.jellyfishes[0].vy = 0.0;
+        aq.jellyfishes[0].tilt = 0.0;
+        aq.jellyfishes[0].target_tilt = 0.0;
+        aq.jellyfishes[0].tilt_timer = 5.0;
+        aq.jellyfishes[0].drift_phase = 0.0;
+        aq.jellyfishes[0].pulse_phase = 4.5; // relaxation phase so propulsion doesn't mask curiosity
+
+        aq.jellyfishes[1].variant = JellyfishVariant::AbyssalComb;
+        aq.jellyfishes[1].x = 1000.0;
+        aq.jellyfishes[1].y = 400.0;
+        aq.jellyfishes[1].vx = 0.0;
+        aq.jellyfishes[1].vy = 0.0;
+        aq.jellyfishes[1].tilt = 0.0;
+        aq.jellyfishes[1].target_tilt = 0.0;
+        aq.jellyfishes[1].tilt_timer = 5.0;
+        aq.jellyfishes[1].drift_phase = 0.0;
+        aq.jellyfishes[1].pulse_phase = 4.5;
+
+        aq.set_desktop_cursor(Some((610.0, 400.0)));
+        for _ in 0..8 {
+            aq.update(1.0 / 30.0);
+        }
+        assert!(
+            aq.jellyfishes[0].x > 500.0,
+            "CrystalJelly should drift curiously toward nearby cursor at 110px"
+        );
+
+        aq.set_desktop_cursor(Some((1090.0, 400.0)));
+        for _ in 0..8 {
+            aq.update(1.0 / 30.0);
+        }
+        assert!(
+            aq.jellyfishes[1].x < 1000.0,
+            "AbyssalComb should shyly drift away from nearby cursor at 90px"
+        );
+    }
+
+    #[test]
+    fn jellyfish_burst_evades_large_and_fast_fish_but_ignores_calm_minnow() {
+        let mut aq = Aquarium::new(1600.0, 900.0, 4242);
+        aq.set_predator_enabled(false);
+        aq.set_desktop_cursor(None);
+
+        let minnow_idx = aq
+            .fishes
+            .iter()
+            .position(|f| f.species == FishSpecies::Minnow)
+            .expect("Minnow exists");
+        let large_idx = aq
+            .fishes
+            .iter()
+            .position(|f| {
+                matches!(
+                    f.species,
+                    FishSpecies::FancyKoi
+                        | FishSpecies::Angelfish
+                        | FishSpecies::ReefTang
+                        | FishSpecies::Betta
+                )
+            })
+            .expect("Large showcase fish exists");
+
+        let park_all_fish_except = |aq: &mut Aquarium, keep: usize| {
+            for (fi, f) in aq.fishes.iter_mut().enumerate() {
+                if fi != keep {
+                    f.x = 1520.0;
+                    f.y = 140.0;
+                    f.z = 0.05;
+                    f.vx = 0.0;
+                    f.vy = 0.0;
+                }
+            }
+        };
+
+        // Keep second jellyfish far out of range
+        aq.jellyfishes[1].x = 1520.0;
+        aq.jellyfishes[1].y = 140.0;
+        aq.jellyfishes[1].z = 0.05;
+
+        // Case A: Calm slow minnow nearby should NOT startle the jellyfish
+        park_all_fish_except(&mut aq, minnow_idx);
+        {
+            let j = &mut aq.jellyfishes[0];
+            j.x = 700.0;
+            j.y = 420.0;
+            j.z = 0.45;
+            j.preferred_z = 0.45;
+            j.vx = 0.0;
+            j.vy = 0.0;
+            j.ripple_timer = 0.0;
+        }
+        {
+            let f = &mut aq.fishes[minnow_idx];
+            f.x = 665.0;
+            f.y = 420.0;
+            f.z = 0.45;
+            f.preferred_z = 0.45;
+            f.vx = 18.0;
+            f.vy = 0.0;
+            f.preferred_dir_x = 1.0;
+        }
+        aq.update(1.0 / 30.0);
+        assert_eq!(
+            aq.jellyfishes[0].ripple_timer, 0.0,
+            "Calm slow minnow should not trigger jellyfish startle ripple"
+        );
+
+        // Case B: Approaching large fish startles jellyfish, pushes it away, and unlocks burst speed > max_speed
+        park_all_fish_except(&mut aq, large_idx);
+        let normal_max_speed = aq.jellyfishes[0].variant.profile().max_speed;
+        {
+            let j = &mut aq.jellyfishes[0];
+            j.x = 700.0;
+            j.y = 420.0;
+            j.z = 0.45;
+            j.preferred_z = 0.45;
+            j.vx = 0.0;
+            j.vy = 0.0;
+            j.tilt = 0.0;
+            j.target_tilt = 0.0;
+            j.tilt_timer = 5.0;
+            j.ripple_timer = 0.0;
+        }
+        {
+            let f = &mut aq.fishes[large_idx];
+            f.x = 655.0;
+            f.y = 420.0;
+            f.z = 0.45;
+            f.preferred_z = 0.45;
+            f.vx = 85.0;
+            f.vy = 0.0;
+            f.preferred_dir_x = 1.0;
+        }
+
+        let mut peak_speed = 0.0_f32;
+        for _ in 0..20 {
+            // Keep large fish aggressively approaching nearby so we measure peak burst evasion
+            aq.fishes[large_idx].x = aq.jellyfishes[0].x - 24.0;
+            aq.fishes[large_idx].y = aq.jellyfishes[0].y;
+            aq.fishes[large_idx].z = aq.jellyfishes[0].z;
+            aq.fishes[large_idx].vx = 110.0;
+            aq.fishes[large_idx].vy = 0.0;
+            aq.update(1.0 / 30.0);
+            let spd = (aq.jellyfishes[0].vx.powi(2) + aq.jellyfishes[0].vy.powi(2)).sqrt();
+            peak_speed = peak_speed.max(spd);
+        }
+        assert!(
+            aq.jellyfishes[0].ripple_timer > 0.5,
+            "Approaching large fish should trigger jellyfish startle ripple"
+        );
+        assert!(
+            aq.jellyfishes[0].vx > 0.0,
+            "Jellyfish should evade away from approaching large fish"
+        );
+        assert!(
+            peak_speed > normal_max_speed,
+            "Startled jellyfish burst speed ({peak_speed}) should exceed normal max_speed ({normal_max_speed})"
+        );
+
+        // Case C: Fast darting minnow also startles the jellyfish
+        park_all_fish_except(&mut aq, minnow_idx);
+        {
+            let j = &mut aq.jellyfishes[0];
+            j.x = 700.0;
+            j.y = 420.0;
+            j.z = 0.45;
+            j.preferred_z = 0.45;
+            j.vx = 0.0;
+            j.vy = 0.0;
+            j.tilt = 0.0;
+            j.target_tilt = 0.0;
+            j.tilt_timer = 5.0;
+            j.ripple_timer = 0.0;
+        }
+        {
+            let f = &mut aq.fishes[minnow_idx];
+            f.x = 665.0;
+            f.y = 420.0;
+            f.z = 0.45;
+            f.preferred_z = 0.45;
+            f.vx = 115.0;
+            f.vy = 0.0;
+            f.preferred_dir_x = 1.0;
+        }
+        aq.update(1.0 / 30.0);
+        assert!(
+            aq.jellyfishes[0].ripple_timer > 0.4,
+            "Fast darting minnow should startle jellyfish"
+        );
+        assert!(
+            aq.jellyfishes[0].vx > 0.0,
+            "Jellyfish should drift away from fast darting minnow"
         );
     }
 }

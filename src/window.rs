@@ -87,6 +87,7 @@ const IDM_SHARK_MODE_HAMMER: usize = 1044;
 const IDM_SHARK_MODE_TIGER: usize = 1045;
 const IDM_SHARK_MODE_MAKO: usize = 1046;
 const IDM_SHARK_MODE_ABYSSAL: usize = 1047;
+const IDM_TOGGLE_JELLYFISH: usize = 1048;
 const IDM_TOGGLE_CURSOR_INTERACT: usize = 1006;
 const IDM_SPAWN_SHINY: usize = 1007;
 const IDM_TOGGLE_AUTOSTART: usize = 1008;
@@ -1061,6 +1062,7 @@ struct AppState {
     click_desktop_to_feed: bool,
     cursor_interact: bool,
     predator_enabled: bool,
+    jellyfish_enabled: bool,
     shark_mode: SharkMode,
     smoothed_dt: f32,
     tick_counter: u32,
@@ -1078,6 +1080,7 @@ impl AppState {
             click_desktop_to_feed: self.click_desktop_to_feed,
             cursor_interact: self.cursor_interact,
             predator_enabled: self.predator_enabled,
+            jellyfish_enabled: self.jellyfish_enabled,
             shark_mode: self.shark_mode,
             day_night_mode: self.day_night_mode,
             pomodoro_enabled: self.pomodoro_enabled,
@@ -1141,6 +1144,7 @@ impl AppState {
         self.aquarium.set_day_night_mode(self.day_night_mode);
         self.aquarium.set_local_hour(current_local_hour_f32());
         self.aquarium.set_predator_enabled(self.predator_enabled);
+        self.aquarium.set_jellyfish_enabled(self.jellyfish_enabled);
         self.aquarium.set_cursor_interact(self.cursor_interact);
         self.aquarium.set_pomodoro_enabled(self.pomodoro_enabled);
         if let Some(alert) = initial_alert {
@@ -1279,6 +1283,12 @@ impl AppState {
                 );
                 let _ = AppendMenuW(menu, MF_POPUP, shark_menu.0 as usize, w!("Predator Shark"));
             }
+            let _ = AppendMenuW(
+                menu,
+                checked(self.jellyfish_enabled),
+                IDM_TOGGLE_JELLYFISH,
+                w!("Show Jellyfish (3D Bioluminescent)"),
+            );
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
@@ -1508,6 +1518,11 @@ impl AppState {
             IDM_TOGGLE_PREDATOR => {
                 self.predator_enabled = !self.predator_enabled;
                 self.aquarium.set_predator_enabled(self.predator_enabled);
+                self.save_config();
+            }
+            IDM_TOGGLE_JELLYFISH => {
+                self.jellyfish_enabled = !self.jellyfish_enabled;
+                self.aquarium.set_jellyfish_enabled(self.jellyfish_enabled);
                 self.save_config();
             }
             IDM_SHARK_CYCLE => {
@@ -1887,6 +1902,7 @@ pub fn run_overlay(
         aquarium.set_local_hour(current_local_hour_f32());
         aquarium.set_cursor_interact(cfg.cursor_interact);
         aquarium.set_predator_enabled(cfg.predator_enabled);
+        aquarium.set_jellyfish_enabled(cfg.jellyfish_enabled);
         aquarium.set_shark_mode(cfg.shark_mode);
         aquarium.set_pomodoro_enabled(cfg.pomodoro_enabled);
         aquarium.set_total_meals_fed(cfg.total_meals_fed);
@@ -1915,6 +1931,7 @@ pub fn run_overlay(
             click_desktop_to_feed: cfg.click_desktop_to_feed,
             cursor_interact: cfg.cursor_interact,
             predator_enabled: cfg.predator_enabled,
+            jellyfish_enabled: cfg.jellyfish_enabled,
             shark_mode: cfg.shark_mode,
             smoothed_dt: 1.0 / (initial_perf.target_fps() as f32),
             tick_counter: 0,

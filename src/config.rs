@@ -52,6 +52,7 @@ pub struct AppConfig {
     pub click_desktop_to_feed: bool,
     pub cursor_interact: bool,
     pub predator_enabled: bool,
+    pub jellyfish_enabled: bool,
     pub shark_mode: SharkMode,
     pub day_night_mode: DayNightMode,
     pub pomodoro_enabled: bool,
@@ -71,6 +72,7 @@ impl Default for AppConfig {
             click_desktop_to_feed: true,
             cursor_interact: true,
             predator_enabled: true,
+            jellyfish_enabled: true,
             shark_mode: SharkMode::Mixed,
             day_night_mode: DayNightMode::Auto,
             pomodoro_enabled: false,
@@ -124,7 +126,7 @@ impl AppConfig {
             Some(i) => i.to_string(),
         };
         format!(
-            "theme={}\ntank_style={}\nperformance={}\nghost_mode={}\nclick_desktop_to_feed={}\ncursor_interact={}\npredator_enabled={}\nshark_mode={}\nday_night_mode={}\npomodoro_enabled={}\ndisplay={}\ntotal_meals_fed={}\n",
+            "theme={}\ntank_style={}\nperformance={}\nghost_mode={}\nclick_desktop_to_feed={}\ncursor_interact={}\npredator_enabled={}\njellyfish_enabled={}\nshark_mode={}\nday_night_mode={}\npomodoro_enabled={}\ndisplay={}\ntotal_meals_fed={}\n",
             theme_str,
             self.tank_style.as_str(),
             self.performance.as_str(),
@@ -132,6 +134,7 @@ impl AppConfig {
             self.click_desktop_to_feed,
             self.cursor_interact,
             self.predator_enabled,
+            self.jellyfish_enabled,
             self.shark_mode.as_str(),
             dn_str,
             self.pomodoro_enabled,
@@ -187,6 +190,11 @@ impl AppConfig {
                 "predator_enabled" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.predator_enabled = b;
+                    }
+                }
+                "jellyfish_enabled" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.jellyfish_enabled = b;
                     }
                 }
                 "shark_mode" => {
@@ -315,6 +323,7 @@ mod tests {
             click_desktop_to_feed: false,
             cursor_interact: true,
             predator_enabled: false,
+            jellyfish_enabled: false,
             shark_mode: SharkMode::Single(crate::sharks::SharkVariant::Hammerhead),
             day_night_mode: DayNightMode::AlwaysNight,
             pomodoro_enabled: true,
