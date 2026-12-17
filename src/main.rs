@@ -12,6 +12,7 @@
 mod aquarium;
 mod config;
 mod ipc;
+mod sharks;
 mod species;
 mod wildlife;
 #[cfg(windows)]

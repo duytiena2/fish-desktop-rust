@@ -67,6 +67,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::aquarium::{Aquarium, DayNightMode, Rgb, TankStyle, Theme, ViewportRect};
 use crate::config::{autostart, AppConfig, PerformanceMode};
 use crate::ipc::IpcServer;
+use crate::sharks::{SharkMode, SharkVariant};
 
 const TIMER_FRAME_ID: usize = 1;
 const HOTKEY_FEED_ID: i32 = 1;
@@ -78,6 +79,14 @@ const IDM_FEED_FISH: usize = 1002;
 const IDM_SPAWN_FISH: usize = 1003;
 const IDM_TOGGLE_CLICK_FEED: usize = 1004;
 const IDM_TOGGLE_PREDATOR: usize = 1005;
+const IDM_SHARK_CYCLE: usize = 1040;
+const IDM_SHARK_SPAWN_EXTRA: usize = 1041;
+const IDM_SHARK_MODE_MIXED: usize = 1042;
+const IDM_SHARK_MODE_WHITE: usize = 1043;
+const IDM_SHARK_MODE_HAMMER: usize = 1044;
+const IDM_SHARK_MODE_TIGER: usize = 1045;
+const IDM_SHARK_MODE_MAKO: usize = 1046;
+const IDM_SHARK_MODE_ABYSSAL: usize = 1047;
 const IDM_TOGGLE_CURSOR_INTERACT: usize = 1006;
 const IDM_SPAWN_SHINY: usize = 1007;
 const IDM_TOGGLE_AUTOSTART: usize = 1008;
@@ -1052,6 +1061,7 @@ struct AppState {
     click_desktop_to_feed: bool,
     cursor_interact: bool,
     predator_enabled: bool,
+    shark_mode: SharkMode,
     smoothed_dt: f32,
     tick_counter: u32,
     last_tick: Instant,
@@ -1068,6 +1078,7 @@ impl AppState {
             click_desktop_to_feed: self.click_desktop_to_feed,
             cursor_interact: self.cursor_interact,
             predator_enabled: self.predator_enabled,
+            shark_mode: self.shark_mode,
             day_night_mode: self.day_night_mode,
             pomodoro_enabled: self.pomodoro_enabled,
             single_monitor_idx: match self.display_mode {
@@ -1209,12 +1220,65 @@ impl AppState {
                 IDM_TOGGLE_CURSOR_INTERACT,
                 w!("Cursor Interaction (Ripple / Curiosity)"),
             );
-            let _ = AppendMenuW(
-                menu,
-                checked(self.predator_enabled),
-                IDM_TOGGLE_PREDATOR,
-                w!("Predator Shark"),
-            );
+            // Predator Shark submenu (enable/disable, cycle, pack spawn, species variants)
+            if let Ok(shark_menu) = CreatePopupMenu() {
+                let _ = AppendMenuW(
+                    shark_menu,
+                    checked(self.predator_enabled),
+                    IDM_TOGGLE_PREDATOR,
+                    w!("Enable Sharks"),
+                );
+                let _ = AppendMenuW(
+                    shark_menu,
+                    MF_STRING,
+                    IDM_SHARK_CYCLE,
+                    w!("Cycle Next Shark Variant"),
+                );
+                let _ = AppendMenuW(
+                    shark_menu,
+                    MF_STRING,
+                    IDM_SHARK_SPAWN_EXTRA,
+                    w!("Add Another Shark (up to 3)"),
+                );
+                let _ = AppendMenuW(shark_menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(
+                    shark_menu,
+                    checked(self.shark_mode == SharkMode::Mixed),
+                    IDM_SHARK_MODE_MIXED,
+                    w!("Mixed Species (Auto)"),
+                );
+                let _ = AppendMenuW(
+                    shark_menu,
+                    checked(self.shark_mode == SharkMode::Single(SharkVariant::GreatWhite)),
+                    IDM_SHARK_MODE_WHITE,
+                    w!("Great White (Balanced)"),
+                );
+                let _ = AppendMenuW(
+                    shark_menu,
+                    checked(self.shark_mode == SharkMode::Single(SharkVariant::Hammerhead)),
+                    IDM_SHARK_MODE_HAMMER,
+                    w!("Hammerhead (Wide Radar)"),
+                );
+                let _ = AppendMenuW(
+                    shark_menu,
+                    checked(self.shark_mode == SharkMode::Single(SharkVariant::TigerShark)),
+                    IDM_SHARK_MODE_TIGER,
+                    w!("Tiger Shark (Striped & Heavy)"),
+                );
+                let _ = AppendMenuW(
+                    shark_menu,
+                    checked(self.shark_mode == SharkMode::Single(SharkVariant::BlueMako)),
+                    IDM_SHARK_MODE_MAKO,
+                    w!("Blue Mako (High Speed)"),
+                );
+                let _ = AppendMenuW(
+                    shark_menu,
+                    checked(self.shark_mode == SharkMode::Single(SharkVariant::AbyssalNeon)),
+                    IDM_SHARK_MODE_ABYSSAL,
+                    w!("Abyssal Neon (Stealth Glow)"),
+                );
+                let _ = AppendMenuW(menu, MF_POPUP, shark_menu.0 as usize, w!("Predator Shark"));
+            }
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
@@ -1444,6 +1508,46 @@ impl AppState {
             IDM_TOGGLE_PREDATOR => {
                 self.predator_enabled = !self.predator_enabled;
                 self.aquarium.set_predator_enabled(self.predator_enabled);
+                self.save_config();
+            }
+            IDM_SHARK_CYCLE => {
+                self.predator_enabled = true;
+                self.aquarium.cycle_shark_variant();
+                self.save_config();
+            }
+            IDM_SHARK_SPAWN_EXTRA => {
+                self.predator_enabled = true;
+                self.aquarium.spawn_extra_shark();
+                self.save_config();
+            }
+            IDM_SHARK_MODE_MIXED => {
+                self.shark_mode = SharkMode::Mixed;
+                self.aquarium.set_shark_mode(self.shark_mode);
+                self.save_config();
+            }
+            IDM_SHARK_MODE_WHITE => {
+                self.shark_mode = SharkMode::Single(SharkVariant::GreatWhite);
+                self.aquarium.set_shark_mode(self.shark_mode);
+                self.save_config();
+            }
+            IDM_SHARK_MODE_HAMMER => {
+                self.shark_mode = SharkMode::Single(SharkVariant::Hammerhead);
+                self.aquarium.set_shark_mode(self.shark_mode);
+                self.save_config();
+            }
+            IDM_SHARK_MODE_TIGER => {
+                self.shark_mode = SharkMode::Single(SharkVariant::TigerShark);
+                self.aquarium.set_shark_mode(self.shark_mode);
+                self.save_config();
+            }
+            IDM_SHARK_MODE_MAKO => {
+                self.shark_mode = SharkMode::Single(SharkVariant::BlueMako);
+                self.aquarium.set_shark_mode(self.shark_mode);
+                self.save_config();
+            }
+            IDM_SHARK_MODE_ABYSSAL => {
+                self.shark_mode = SharkMode::Single(SharkVariant::AbyssalNeon);
+                self.aquarium.set_shark_mode(self.shark_mode);
                 self.save_config();
             }
             IDM_FEED_FISH => self.aquarium.drop_food_from_top(),
@@ -1783,6 +1887,7 @@ pub fn run_overlay(
         aquarium.set_local_hour(current_local_hour_f32());
         aquarium.set_cursor_interact(cfg.cursor_interact);
         aquarium.set_predator_enabled(cfg.predator_enabled);
+        aquarium.set_shark_mode(cfg.shark_mode);
         aquarium.set_pomodoro_enabled(cfg.pomodoro_enabled);
         aquarium.set_total_meals_fed(cfg.total_meals_fed);
 
@@ -1810,6 +1915,7 @@ pub fn run_overlay(
             click_desktop_to_feed: cfg.click_desktop_to_feed,
             cursor_interact: cfg.cursor_interact,
             predator_enabled: cfg.predator_enabled,
+            shark_mode: cfg.shark_mode,
             smoothed_dt: 1.0 / (initial_perf.target_fps() as f32),
             tick_counter: 0,
             last_tick: Instant::now(),
