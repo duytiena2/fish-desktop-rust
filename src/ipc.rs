@@ -1,11 +1,12 @@
-//! Lightweight local IPC alert listener & sender.
+//! Lightweight local IPC alert & remote-command listener and sender.
 //!
 //! Supports BOTH:
 //! 1. Windows Named Pipe: `\\.\pipe\ascii_aquarium`
-//!    - Example (CMD):        `echo cargo build done > \\.\pipe\ascii_aquarium`
-//!    - Example (CLI):        `ascii-aquarium.exe --send "cargo build done"`
+//!    - Example (CMD):    `echo cargo build done > \\.\pipe\ascii_aquarium`
+//!    - Example (CLI):    `ascii-aquarium.exe --send "ok: cargo build done"`
+//!    - Remote command:   `ascii-aquarium.exe --cmd feed`
 //! 2. Local UDP socket: `127.0.0.1:47291` (override via `ASCII_AQUARIUM_UDP_PORT`)
-//!    - Example (Python):     `socket.socket(type=socket.SOCK_DGRAM).sendto(b"cargo build done", ("127.0.0.1", 47291))`
+//!    - Example (Python): `socket.socket(type=socket.SOCK_DGRAM).sendto(b"cargo build done", ("127.0.0.1", 47291))`
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -18,7 +19,36 @@ use std::time::Duration;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\ascii_aquarium";
 pub const DEFAULT_UDP_PORT: u16 = 47291;
+pub const CMD_PREFIX: &str = "__cmd__:";
 const MAX_PAYLOAD_BYTES: usize = 2048;
+
+/// Structured IPC payload delivered to the running aquarium instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcMessage {
+    /// Display a whale banner alert (supports `ok:`, `err:`, `break:` prefixes).
+    Alert(String),
+    /// Execute a remote control command (`feed`, `pause`, `resume`, `theme:matrix`, `style:zen`, ...).
+    Command(String),
+}
+
+impl IpcMessage {
+    pub fn parse(line: &str) -> Option<Self> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix(CMD_PREFIX) {
+            let cmd = rest.trim();
+            if cmd.is_empty() {
+                None
+            } else {
+                Some(IpcMessage::Command(cmd.to_string()))
+            }
+        } else {
+            Some(IpcMessage::Alert(trimmed.to_string()))
+        }
+    }
+}
 
 /// Resolve configured UDP port from `ASCII_AQUARIUM_UDP_PORT` or default `47291`.
 pub fn configured_udp_port() -> u16 {
@@ -29,9 +59,9 @@ pub fn configured_udp_port() -> u16 {
         .unwrap_or(DEFAULT_UDP_PORT)
 }
 
-/// Owns background IPC listener threads and exposes a non-blocking alert receiver.
+/// Owns background IPC listener threads and exposes a non-blocking message receiver.
 pub struct IpcServer {
-    receiver: Receiver<String>,
+    receiver: Receiver<IpcMessage>,
     shutdown: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -39,7 +69,7 @@ pub struct IpcServer {
 impl IpcServer {
     /// Start the local UDP socket and (on Windows) Named Pipe listener threads.
     pub fn start() -> Self {
-        let (tx, rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel::<IpcMessage>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::with_capacity(2);
 
@@ -78,10 +108,10 @@ impl IpcServer {
         }
     }
 
-    /// Drain all pending alerts without blocking the render/UI thread.
-    pub fn drain_alerts<F: FnMut(String)>(&self, mut on_alert: F) {
+    /// Drain all pending IPC messages without blocking the render/UI thread.
+    pub fn drain_messages<F: FnMut(IpcMessage)>(&self, mut on_msg: F) {
         while let Ok(msg) = self.receiver.try_recv() {
-            on_alert(msg);
+            on_msg(msg);
         }
     }
 }
@@ -98,17 +128,16 @@ impl Drop for IpcServer {
     }
 }
 
-fn dispatch_payload(bytes: &[u8], tx: &Sender<String>) {
+fn dispatch_payload(bytes: &[u8], tx: &Sender<IpcMessage>) {
     let text = String::from_utf8_lossy(bytes);
     for line in text.lines() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            let _ = tx.send(trimmed.to_string());
+        if let Some(msg) = IpcMessage::parse(line) {
+            let _ = tx.send(msg);
         }
     }
 }
 
-fn run_udp_loop(port: u16, tx: Sender<String>, shutdown: Arc<AtomicBool>) {
+fn run_udp_loop(port: u16, tx: Sender<IpcMessage>, shutdown: Arc<AtomicBool>) {
     let Ok(socket) = UdpSocket::bind(("127.0.0.1", port)) else {
         return;
     };
@@ -125,16 +154,22 @@ fn run_udp_loop(port: u16, tx: Sender<String>, shutdown: Arc<AtomicBool>) {
     }
 }
 
-/// Send an alert message to a running `ascii-aquarium` instance (Named Pipe first, UDP fallback).
-pub fn send_alert(message: &str) -> Result<(), String> {
-    let payload = message.trim();
-    if payload.is_empty() {
-        return Err("Alert message cannot be empty".to_string());
-    }
-
+fn send_raw_payload(payload: &str) -> Result<(), String> {
     #[cfg(windows)]
-    if win_pipe::write_pipe_message(payload).is_ok() {
-        return Ok(());
+    {
+        match win_pipe::write_pipe_message(payload) {
+            Ok(()) => return Ok(()),
+            Err(pipe_err) => {
+                // Only fall back silently to UDP if a custom UDP port was explicitly requested
+                // or the instance mutex proves an overlay is alive (pipe transiently busy).
+                let has_custom_udp = std::env::var("ASCII_AQUARIUM_UDP_PORT").is_ok();
+                if !has_custom_udp && !win_pipe::is_overlay_running() {
+                    return Err(format!(
+                        "ascii-aquarium is not running (Named Pipe unavailable: {pipe_err})"
+                    ));
+                }
+            }
+        }
     }
 
     let port = configured_udp_port();
@@ -145,9 +180,28 @@ pub fn send_alert(message: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Send an alert message to a running `ascii-aquarium` instance (Named Pipe first, UDP fallback).
+pub fn send_alert(message: &str) -> Result<(), String> {
+    let payload = message.trim();
+    if payload.is_empty() {
+        return Err("Alert message cannot be empty".to_string());
+    }
+    send_raw_payload(payload)
+}
+
+/// Send a remote control command (`feed`, `pause`, `resume`, `theme:matrix`, `style:zen`, ...).
+pub fn send_command(command: &str) -> Result<(), String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("Command cannot be empty".to_string());
+    }
+    let payload = format!("{CMD_PREFIX}{trimmed}");
+    send_raw_payload(&payload)
+}
+
 #[cfg(windows)]
 mod win_pipe {
-    use super::{dispatch_payload, MAX_PAYLOAD_BYTES, PIPE_NAME};
+    use super::{dispatch_payload, IpcMessage, MAX_PAYLOAD_BYTES, PIPE_NAME};
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -164,8 +218,25 @@ mod win_pipe {
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_TYPE_BYTE, PIPE_WAIT,
     };
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 
-    pub fn run_pipe_loop(tx: Sender<String>, shutdown: Arc<AtomicBool>) {
+    pub fn is_overlay_running() -> bool {
+        unsafe {
+            match OpenMutexW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                false,
+                w!("Local\\AsciiAquariumDesktopOverlayMutex"),
+            ) {
+                Ok(handle) => {
+                    let _ = CloseHandle(handle);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    pub fn run_pipe_loop(tx: Sender<IpcMessage>, shutdown: Arc<AtomicBool>) {
         while !shutdown.load(Ordering::Relaxed) {
             let handle = unsafe {
                 CreateNamedPipeW(
@@ -197,7 +268,8 @@ mod win_pipe {
                 let mut chunk = [0u8; 512];
                 loop {
                     let mut bytes_read = 0u32;
-                    let ok = unsafe { ReadFile(handle, Some(&mut chunk), Some(&mut bytes_read), None) };
+                    let ok =
+                        unsafe { ReadFile(handle, Some(&mut chunk), Some(&mut bytes_read), None) };
                     if ok.is_err() || bytes_read == 0 {
                         break;
                     }
@@ -240,10 +312,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dispatch_splits_multiline_and_ignores_blank_lines() {
+    fn dispatch_splits_multiline_and_parses_commands() {
         let (tx, rx) = mpsc::channel();
-        dispatch_payload(b"  cargo build done \r\n\n  tests passed  \n", &tx);
-        let collected: Vec<String> = rx.try_iter().collect();
-        assert_eq!(collected, vec!["cargo build done", "tests passed"]);
+        dispatch_payload(
+            b"  cargo build done \r\n\n  __cmd__:feed  \n  tests passed  \n",
+            &tx,
+        );
+        let collected: Vec<IpcMessage> = rx.try_iter().collect();
+        assert_eq!(
+            collected,
+            vec![
+                IpcMessage::Alert("cargo build done".into()),
+                IpcMessage::Command("feed".into()),
+                IpcMessage::Alert("tests passed".into()),
+            ]
+        );
     }
 }

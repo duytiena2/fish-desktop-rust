@@ -1,12 +1,12 @@
 //! Lightweight zero-dependency persistence (`%APPDATA%\AsciiAquarium\config.ini`)
-//! and Windows Run-key auto-start management.
+//! with atomic save and Windows Run-key auto-start management.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::aquarium::{DayNightMode, TankStyle, Theme};
+use crate::aquarium::{DayNightMode, DensityPreset, TankStyle, Theme};
 use crate::sharks::SharkMode;
 
 /// FPS budget preset selectable from the tray menu (friendly for low-end PCs).
@@ -42,20 +42,46 @@ impl PerformanceMode {
     }
 }
 
+/// Normalize opacity percentage to one of the supported presets (`50`, `75`, `100`).
+pub fn clamp_opacity_pct(val: u8) -> u8 {
+    if val <= 62 {
+        50
+    } else if val <= 87 {
+        75
+    } else {
+        100
+    }
+}
+
+/// Normalize Pomodoro duration in minutes to supported preset (`25`, `45`, `60`).
+pub fn normalize_pomodoro_minutes(mins: u32) -> u32 {
+    if mins <= 35 {
+        25
+    } else if mins <= 52 {
+        45
+    } else {
+        60
+    }
+}
+
 /// Persisted user preferences.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     pub theme: Theme,
     pub tank_style: TankStyle,
+    pub density: DensityPreset,
+    pub opacity_pct: u8,
     pub performance: PerformanceMode,
     pub ghost_mode: bool,
     pub click_desktop_to_feed: bool,
     pub cursor_interact: bool,
     pub predator_enabled: bool,
     pub jellyfish_enabled: bool,
+    pub caustics_enabled: bool,
     pub shark_mode: SharkMode,
     pub day_night_mode: DayNightMode,
     pub pomodoro_enabled: bool,
+    pub pomodoro_minutes: u32,
     /// `None` = All Monitors, `Some(idx)` = single monitor index.
     pub single_monitor_idx: Option<usize>,
     /// Lifetime count of food pellets eaten (cozy stat).
@@ -67,15 +93,19 @@ impl Default for AppConfig {
         Self {
             theme: Theme::OceanCyan,
             tank_style: TankStyle::FullEcosystem,
+            density: DensityPreset::Normal,
+            opacity_pct: 100,
             performance: PerformanceMode::Smooth60,
             ghost_mode: true,
             click_desktop_to_feed: true,
             cursor_interact: true,
             predator_enabled: true,
             jellyfish_enabled: true,
+            caustics_enabled: true,
             shark_mode: SharkMode::Mixed,
             day_night_mode: DayNightMode::Auto,
             pomodoro_enabled: false,
+            pomodoro_minutes: 45,
             single_monitor_idx: None,
             total_meals_fed: 0,
         }
@@ -104,10 +134,26 @@ impl AppConfig {
         let Some(path) = Self::config_path() else {
             return;
         };
+        let _ = self.save_to_path(&path);
+    }
+
+    /// Atomically persist config via a sibling temporary file + rename so crashes never truncate `config.ini`.
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
-        let _ = fs::write(&path, self.to_ini());
+        let tmp_path = path.with_extension("ini.tmp");
+        let content = self.to_ini();
+        fs::write(&tmp_path, &content)?;
+        if fs::rename(&tmp_path, path).is_err() {
+            // Fallback on filesystems where rename over existing fails
+            let _ = fs::remove_file(path);
+            if let Err(err) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     pub fn to_ini(&self) -> String {
@@ -126,18 +172,22 @@ impl AppConfig {
             Some(i) => i.to_string(),
         };
         format!(
-            "theme={}\ntank_style={}\nperformance={}\nghost_mode={}\nclick_desktop_to_feed={}\ncursor_interact={}\npredator_enabled={}\njellyfish_enabled={}\nshark_mode={}\nday_night_mode={}\npomodoro_enabled={}\ndisplay={}\ntotal_meals_fed={}\n",
+            "theme={}\ntank_style={}\ndensity={}\nopacity={}\nperformance={}\nghost_mode={}\nclick_desktop_to_feed={}\ncursor_interact={}\npredator_enabled={}\njellyfish_enabled={}\ncaustics_enabled={}\nshark_mode={}\nday_night_mode={}\npomodoro_enabled={}\npomodoro_minutes={}\ndisplay={}\ntotal_meals_fed={}\n",
             theme_str,
             self.tank_style.as_str(),
+            self.density.as_str(),
+            clamp_opacity_pct(self.opacity_pct),
             self.performance.as_str(),
             self.ghost_mode,
             self.click_desktop_to_feed,
             self.cursor_interact,
             self.predator_enabled,
             self.jellyfish_enabled,
+            self.caustics_enabled,
             self.shark_mode.as_str(),
             dn_str,
             self.pomodoro_enabled,
+            normalize_pomodoro_minutes(self.pomodoro_minutes),
             disp_str,
             self.total_meals_fed,
         )
@@ -165,6 +215,16 @@ impl AppConfig {
                 "tank_style" => {
                     if let Some(style) = TankStyle::parse(val) {
                         cfg.tank_style = style;
+                    }
+                }
+                "density" => {
+                    if let Some(d) = DensityPreset::parse(val) {
+                        cfg.density = d;
+                    }
+                }
+                "opacity" => {
+                    if let Ok(n) = val.parse::<u8>() {
+                        cfg.opacity_pct = clamp_opacity_pct(n);
                     }
                 }
                 "performance" => {
@@ -197,6 +257,11 @@ impl AppConfig {
                         cfg.jellyfish_enabled = b;
                     }
                 }
+                "caustics_enabled" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.caustics_enabled = b;
+                    }
+                }
                 "shark_mode" => {
                     if let Some(mode) = SharkMode::parse(val) {
                         cfg.shark_mode = mode;
@@ -211,6 +276,11 @@ impl AppConfig {
                 "pomodoro_enabled" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.pomodoro_enabled = b;
+                    }
+                }
+                "pomodoro_minutes" => {
+                    if let Ok(m) = val.parse::<u32>() {
+                        cfg.pomodoro_minutes = normalize_pomodoro_minutes(m);
                     }
                 }
                 "display" => {
@@ -267,7 +337,8 @@ pub mod autostart {
                 return false;
             }
             let mut size = 0u32;
-            let exists = RegQueryValueExW(hkey, VALUE_NAME, None, None, None, Some(&mut size)).is_ok()
+            let exists = RegQueryValueExW(hkey, VALUE_NAME, None, None, None, Some(&mut size))
+                .is_ok()
                 && size > 2;
             let _ = RegCloseKey(hkey);
             exists
@@ -318,20 +389,52 @@ mod tests {
         let orig = AppConfig {
             theme: Theme::AmberTerminal,
             tank_style: TankStyle::ZenMinimal,
+            density: DensityPreset::Lively,
+            opacity_pct: 75,
             performance: PerformanceMode::Eco30,
             ghost_mode: false,
             click_desktop_to_feed: false,
             cursor_interact: true,
             predator_enabled: false,
             jellyfish_enabled: false,
+            caustics_enabled: false,
             shark_mode: SharkMode::Single(crate::sharks::SharkVariant::Hammerhead),
             day_night_mode: DayNightMode::AlwaysNight,
             pomodoro_enabled: true,
+            pomodoro_minutes: 25,
             single_monitor_idx: Some(1),
             total_meals_fed: 42,
         };
         let raw = orig.to_ini();
         let parsed = AppConfig::parse_ini(&raw);
         assert_eq!(orig, parsed);
+    }
+
+    #[test]
+    fn atomic_save_writes_and_replaces_cleanly() {
+        let tmp_dir = std::env::temp_dir().join("ascii_aquarium_config_test");
+        let path = tmp_dir.join("config.ini");
+        let cfg1 = AppConfig {
+            opacity_pct: 50,
+            total_meals_fed: 11,
+            ..AppConfig::default()
+        };
+        cfg1.save_to_path(&path).expect("initial save succeeds");
+        let loaded1 = AppConfig::parse_ini(&fs::read_to_string(&path).unwrap());
+        assert_eq!(loaded1.opacity_pct, 50);
+        assert_eq!(loaded1.total_meals_fed, 11);
+
+        let cfg2 = AppConfig {
+            opacity_pct: 75,
+            total_meals_fed: 99,
+            ..AppConfig::default()
+        };
+        cfg2.save_to_path(&path).expect("overwrite save succeeds");
+        let loaded2 = AppConfig::parse_ini(&fs::read_to_string(&path).unwrap());
+        assert_eq!(loaded2.opacity_pct, 75);
+        assert_eq!(loaded2.total_meals_fed, 99);
+        assert!(!path.with_extension("ini.tmp").exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

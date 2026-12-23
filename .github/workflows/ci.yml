@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Build, Clippy & Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --all-targets
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Smoke test CLI & headless snapshot
+        shell: pwsh
+        run: |
+          Start-Process -FilePath .\target\release\ascii-aquarium.exe -ArgumentList "--version" -Wait -NoNewWindow
+          Start-Process -FilePath .\target\release\ascii-aquarium.exe -ArgumentList "--snapshot","ci_preview.bmp","--mode","day","--theme","ocean" -Wait -NoNewWindow
+          if (-not (Test-Path ci_preview.bmp)) { exit 1 }
+          $size = (Get-Item .\target\release\ascii-aquarium.exe).Length
+          Write-Host "Release binary size: $([math]::Round($size / 1KB, 1)) KB"

@@ -55,8 +55,8 @@ impl SpeciesColors {
 pub fn classify_glyph_role(ch: char) -> ColorRole {
     match ch {
         '◉' | '●' | '•' | '°' | 'º' | 'o' | 'O' | '*' => ColorRole::Eye,
-        '◣' | '◢' | '◤' | '◥' | '▶' | '◀' | '▷' | '◁' | '▸' | '◂' | '≈' | '~' | '»' | '«'
-        | '>' | '<' | '╱' | '╲' | '/' | '\\' => ColorRole::Fin,
+        '◣' | '◢' | '◤' | '◥' | '▶' | '◀' | '▷' | '◁' | '▸' | '◂' | '≈' | '~' | '»' | '«' | '>'
+        | '<' | '╱' | '╲' | '/' | '\\' => ColorRole::Fin,
         '(' | ')' | '‹' | '›' => ColorRole::Accent,
         _ => ColorRole::Body,
     }
